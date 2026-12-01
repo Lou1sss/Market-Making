@@ -1,0 +1,293 @@
+"""HTTP + WebSocket server.
+
+One process holds every room in memory. A background loop (every 50 ms) advances phase
+timers, flushes room events and pushes state to clients. Each connection has its own
+writer task; state messages are coalesced so a slow client only ever gets the latest
+state instead of an ever-growing backlog.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import secrets
+import time
+from collections import deque
+from pathlib import Path
+
+from starlette.applications import Starlette
+from starlette.responses import FileResponse, JSONResponse
+from starlette.routing import Mount, Route, WebSocketRoute
+from starlette.staticfiles import StaticFiles
+from starlette.websockets import WebSocket, WebSocketDisconnect
+
+from .room import GameError, Player, Room, Settings
+
+STATIC = Path(__file__).resolve().parent.parent / "static"
+LOOP_INTERVAL = 0.05
+STATE_INTERVAL = 0.1  # max 10 state pushes per second per room
+MAX_ROOMS = 500
+MAX_MSG_BYTES = 8192
+RATE_PER_SEC = 25  # sustained messages per second per connection
+RATE_BURST = 50
+EMPTY_ROOM_TTL = 30 * 60
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+rooms: dict[str, Room] = {}
+conns: dict[str, dict[str, "Conn"]] = {}  # room code -> player id -> live connection
+pub_cache: dict[str, tuple[str, str]] = {}  # room code -> (public snapshot JSON, roster JSON)
+last_push: dict[str, float] = {}
+
+
+class Conn:
+    def __init__(self, ws: WebSocket):
+        self.ws = ws
+        self.room: Room | None = None
+        self.player: Player | None = None
+        self.queue: deque[str] = deque()
+        self.state_pending = False
+        self.wake = asyncio.Event()
+        self.closed = False
+        self.trade_cursor = 0
+        self.trade_view: tuple | None = None
+        self.roster_sent: str | None = None
+        self._tokens = float(RATE_BURST)
+        self._t = time.monotonic()
+
+    def allow(self) -> bool:
+        now = time.monotonic()
+        self._tokens = min(RATE_BURST, self._tokens + (now - self._t) * RATE_PER_SEC)
+        self._t = now
+        if self._tokens < 1:
+            return False
+        self._tokens -= 1
+        return True
+
+    def send(self, msg: dict) -> None:
+        if len(self.queue) > 500:  # client is hopelessly behind
+            self.closed = True
+        self.queue.append(json.dumps(msg, ensure_ascii=False))
+        self.wake.set()
+
+    def mark_state(self) -> None:
+        self.state_pending = True
+        self.wake.set()
+
+    def build_state(self) -> str:
+        room, p = self.room, self.player
+        assert room and p
+        view = (room.round, room.status == "settled" or room.settings.show_counterparties)
+        reset = view != self.trade_view
+        if reset:
+            self.trade_view, self.trade_cursor = view, 0
+        new = [room.public_trade(t) for t in room.trades[self.trade_cursor:]]
+        self.trade_cursor = len(room.trades)
+        pub, roster = pub_cache.get(room.code) or snapshot_json(room)
+        rest = json.dumps({"me": room.private_snapshot(p), "trades": new, "trades_reset": reset},
+                          ensure_ascii=False)
+        out = '{"t":"state","pub":' + pub + "," + rest[1:-1]
+        if roster is not self.roster_sent:  # the player list only goes out when it changed
+            self.roster_sent = roster
+            out += ',"roster":' + roster
+        return out + "}"
+
+
+def snapshot_json(room: Room) -> tuple[str, str]:
+    snap = room.public_snapshot()
+    roster = json.dumps(snap.pop("players"), ensure_ascii=False)
+    prev = pub_cache.get(room.code)
+    if prev and prev[1] == roster:
+        roster = prev[1]  # keep identity so connections can tell it is unchanged
+    return json.dumps(snap, ensure_ascii=False), roster
+
+
+async def writer(conn: Conn) -> None:
+    try:
+        while not conn.closed:
+            await conn.wake.wait()
+            conn.wake.clear()
+            while conn.queue:
+                await conn.ws.send_text(conn.queue.popleft())
+            if conn.state_pending and conn.room and conn.player:
+                conn.state_pending = False
+                await conn.ws.send_text(conn.build_state())
+    except Exception:
+        conn.closed = True
+    if conn.closed:
+        with contextlib.suppress(Exception):
+            await conn.ws.close()
+
+
+def new_code() -> str:
+    while True:
+        code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(4))
+        if code not in rooms:
+            return code
+
+
+def bind(conn: Conn, room: Room, player: Player) -> None:
+    old = conns.setdefault(room.code, {}).get(player.id)
+    if old is not None and old is not conn:
+        old.send({"t": "error", "msg": "你在另一个窗口打开了这个房间", "fatal": True})
+        old.closed = True
+        old.wake.set()
+    conns[room.code][player.id] = conn
+    conn.room, conn.player = room, player
+    conn.trade_view = None
+    conn.roster_sent = None
+    room.set_connected(player, True)
+    conn.send({"t": "joined", "code": room.code, "player_id": player.id, "token": player.token,
+               "name": player.name})
+    conn.mark_state()
+
+
+def handle(conn: Conn, msg: dict) -> None:
+    t = msg.get("t")
+    if t == "ping":
+        conn.send({"t": "pong", "now": int(time.time() * 1000)})
+        return
+    if t == "create":
+        if len(rooms) >= MAX_ROOMS:
+            raise GameError("服务器房间数已满，请稍后再试")
+        room = Room(new_code(), Settings.from_dict(msg.get("settings") or {}))
+        rooms[room.code] = room
+        bind(conn, room, room.add_player(msg.get("name", "")))
+        return
+    if t == "join":
+        room = rooms.get(str(msg.get("code", "")).strip().upper())
+        if room is None:
+            raise GameError("房间不存在或已关闭")
+        player = room.player_by_token(msg["token"]) if msg.get("token") else None
+        bind(conn, room, player or room.add_player(msg.get("name", "")))
+        return
+
+    room, p = conn.room, conn.player
+    if room is None or p is None or room.players.get(p.id) is not p:
+        raise GameError("请先加入房间")
+    if t == "order":
+        room.place_order(p, msg.get("side"), msg.get("price"), msg.get("qty"), bool(msg.get("ioc")))
+    elif t == "quote":
+        room.quote(p, msg.get("bid"), msg.get("ask"))
+    elif t == "cancel":
+        room.cancel(p, msg.get("id"))
+    elif t == "cancel_all":
+        room.cancel_all(p)
+    elif t == "settings":
+        room.update_settings(p, msg.get("settings") or {})
+    elif t == "start":
+        room.start(p)
+    elif t == "advance":
+        room.advance(p)
+    elif t == "lobby":
+        room.back_to_lobby(p)
+    elif t == "kick":
+        room.remove_player(p, str(msg.get("player_id", "")))
+    else:
+        raise GameError("未知指令")
+
+
+async def ws_endpoint(ws: WebSocket) -> None:
+    await ws.accept()
+    conn = Conn(ws)
+    task = asyncio.create_task(writer(conn))
+    try:
+        while not conn.closed:
+            text = await ws.receive_text()
+            if len(text) > MAX_MSG_BYTES:
+                conn.send({"t": "error", "msg": "消息过大"})
+                continue
+            if not conn.allow():
+                conn.send({"t": "error", "msg": "操作太频繁，请稍慢一点"})
+                continue
+            try:
+                msg = json.loads(text)
+                if not isinstance(msg, dict):
+                    raise ValueError
+            except ValueError:
+                conn.send({"t": "error", "msg": "消息格式错误"})
+                continue
+            try:
+                handle(conn, msg)
+            except GameError as e:
+                conn.send({"t": "error", "msg": str(e), "ref": msg.get("t")})
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        conn.closed = True
+        conn.wake.set()
+        room, p = conn.room, conn.player
+        if room and p and conns.get(room.code, {}).get(p.id) is conn:
+            del conns[room.code][p.id]
+            room.set_connected(p, False)
+        with contextlib.suppress(Exception):
+            await task
+
+
+async def game_loop() -> None:
+    last_housekeeping = 0.0
+    while True:
+        await asyncio.sleep(LOOP_INTERVAL)
+        now = time.time()
+        do_housekeeping = now - last_housekeeping > 1
+        if do_housekeeping:
+            last_housekeeping = now
+        for code, room in list(rooms.items()):
+            try:
+                room.tick_clock(now)
+                if do_housekeeping:
+                    room.housekeeping(now)
+                    if room.connected_count == 0:
+                        idle_since = max((p.last_seen for p in room.players.values()), default=room.created)
+                        if now - idle_since > EMPTY_ROOM_TTL:
+                            rooms.pop(code, None)
+                            conns.pop(code, None)
+                            pub_cache.pop(code, None)
+                            last_push.pop(code, None)
+                            continue
+                room_conns = conns.get(code, {})
+                events, room.events = room.events, []
+                for target, msg in events:
+                    if target is None:
+                        for c in room_conns.values():
+                            c.send(msg)
+                    elif target in room_conns:
+                        c = room_conns[target]
+                        c.send(msg)
+                        if msg.get("t") == "kicked":
+                            c.closed = True
+                if room.dirty and now - last_push.get(code, 0) >= STATE_INTERVAL:
+                    room.dirty = False
+                    last_push[code] = now
+                    pub_cache[code] = snapshot_json(room)
+                    for c in room_conns.values():
+                        c.mark_state()
+            except Exception as e:  # never let one room take down the loop
+                print(f"[room {code}] error: {e!r}")
+
+
+async def index(request):
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+async def health(request):
+    return JSONResponse({"ok": True, "rooms": len(rooms),
+                         "connections": sum(len(c) for c in conns.values())})
+
+
+@contextlib.asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(game_loop())
+    yield
+    task.cancel()
+
+
+app = Starlette(
+    routes=[
+        Route("/", index),
+        Route("/r/{code}", index),
+        Route("/healthz", health),
+        WebSocketRoute("/ws", ws_endpoint),
+        Mount("/static", StaticFiles(directory=STATIC), name="static"),
+    ],
+    lifespan=lifespan,
+)

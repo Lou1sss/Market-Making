@@ -1,0 +1,10 @@
+# Render Blueprint: one free Docker web service.
+# Game state lives in memory, so keep exactly one instance.
+services:
+  - type: web
+    name: market-making
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /healthz
+    autoDeploy: true

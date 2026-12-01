@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>做市场 · Market Making Game</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="conn-banner" hidden>正在连接服务器…</div>
+
+<!-- ============ HOME ============ -->
+<main id="view-home" class="home" hidden>
+  <section class="home-hero">
+    <p class="eyebrow">多人做市游戏</p>
+    <h1 class="logo">做市场<span class="logo-tick">.</span></h1>
+    <p class="lede">所有人在同一个订单簿上自由报买价、卖价和数量。标的价值一开始没人知道，信息会一点点揭晓，最后按真实值结算盈亏。</p>
+    <div class="ticker" aria-hidden="true">
+      <span class="t-bid">BID 54 × 5</span><span class="t-sep">|</span><span class="t-ask">57 × 3 ASK</span>
+    </div>
+  </section>
+
+  <section class="home-card">
+    <label class="field">
+      <span>你的昵称</span>
+      <input id="home-name" maxlength="20" autocomplete="nickname" placeholder="例如：Alice">
+    </label>
+    <div class="home-actions">
+      <button id="btn-create" class="btn primary">创建房间</button>
+      <div class="join-row">
+        <input id="home-code" maxlength="4" placeholder="房间码" autocomplete="off" aria-label="房间码">
+        <button id="btn-join" class="btn">加入</button>
+      </div>
+    </div>
+    <p id="home-error" class="form-error" hidden></p>
+    <details class="rules">
+      <summary>玩法说明</summary>
+      <ul>
+        <li><b>标的</b>：几张牌或几个骰子的点数之和，或一道估算题的答案。</li>
+        <li><b>报价</b>：任何人都可以挂买单（bid）和卖单（ask），自己选价格和数量。价格优先、时间优先撮合。</li>
+        <li><b>信息</b>：随机标的下，每个人私下能看到其中一张牌或一个骰子。每进入新阶段会公开翻开一部分；估算题每阶段公开一条提示。</li>
+        <li><b>结算</b>：盈亏 = 现金 + 持仓 × 结算值。买低于真实值、卖高于真实值就赚钱。</li>
+      </ul>
+    </details>
+  </section>
+</main>
+
+<!-- ============ LOBBY ============ -->
+<main id="view-lobby" class="lobby" hidden>
+  <header class="lobby-head">
+    <div>
+      <p class="eyebrow">房间码</p>
+      <h1 class="room-code" id="lobby-code">----</h1>
+    </div>
+    <div class="share">
+      <input id="share-link" readonly aria-label="邀请链接">
+      <button id="btn-copy" class="btn">复制邀请链接</button>
+    </div>
+  </header>
+
+  <div class="lobby-grid">
+    <section class="panel">
+      <h2 class="panel-title">玩家 <span id="lobby-count" class="count"></span></h2>
+      <ul id="lobby-players" class="player-list"></ul>
+    </section>
+
+    <section class="panel">
+      <h2 class="panel-title">本轮设置 <span id="settings-note" class="note"></span></h2>
+      <form id="settings-form" autocomplete="off">
+        <div class="seg" role="radiogroup" aria-label="标的类型">
+          <button type="button" data-market="cards">扑克牌之和</button>
+          <button type="button" data-market="dice">骰子之和</button>
+          <button type="button" data-market="fermi">估算题</button>
+        </div>
+        <div id="settings-fields" class="fields"></div>
+      </form>
+      <div class="lobby-start">
+        <p id="start-hint" class="muted"></p>
+        <button id="btn-start" class="btn primary big">开始本轮</button>
+      </div>
+      <p id="lobby-error" class="form-error" hidden></p>
+    </section>
+  </div>
+</main>
+
+<!-- ============ GAME ============ -->
+<main id="view-game" class="game" hidden>
+  <header class="game-bar">
+    <div class="bar-left">
+      <span class="logo small">做市场<span class="logo-tick">.</span></span>
+      <span class="chip" id="g-code"></span>
+      <span class="chip" id="g-round"></span>
+    </div>
+    <div class="bar-mid">
+      <span id="g-phase" class="phase"></span>
+      <span id="g-timer" class="timer">--:--</span>
+    </div>
+    <div class="bar-right" id="host-controls">
+      <button id="btn-advance" class="btn small">进入下一阶段</button>
+    </div>
+  </header>
+
+  <div class="desk">
+    <!-- Order book ladder -->
+    <section class="panel ladder-panel">
+      <div class="panel-title-row">
+        <h2 class="panel-title">订单簿</h2>
+        <label class="take-qty">点击吃单数量 <input id="take-qty" value="1" inputmode="numeric"></label>
+      </div>
+      <div class="ladder-head"><span>我的</span><span>价格</span><span>数量</span><span>单数</span></div>
+      <div id="ladder-asks" class="ladder asks"></div>
+      <div id="ladder-mid" class="ladder-mid"></div>
+      <div id="ladder-bids" class="ladder bids"></div>
+      <p class="muted tiny">点卖单行 = 以该价买入；点买单行 = 以该价卖出（立即成交，剩余不挂）。</p>
+    </section>
+
+    <!-- Market info -->
+    <section class="center-col">
+      <div class="panel market-panel">
+        <p class="eyebrow" id="m-kind"></p>
+        <h2 class="market-title" id="m-title"></h2>
+        <p class="muted" id="m-detail"></p>
+        <div id="m-items" class="items"></div>
+        <div id="m-private" class="private"></div>
+        <ol id="m-hints" class="hints"></ol>
+      </div>
+
+      <div id="results" class="panel results" hidden>
+        <div class="settle-head">
+          <div>
+            <p class="eyebrow">结算值</p>
+            <p class="settle-value" id="r-value"></p>
+            <p class="muted" id="r-note"></p>
+          </div>
+          <div class="my-result" id="r-mine"></div>
+        </div>
+        <div class="table-wrap">
+          <table class="rank-table">
+            <thead><tr><th>#</th><th>玩家</th><th class="num">持仓</th><th class="num">成交量</th><th class="num">本轮盈亏</th><th class="num">累计</th></tr></thead>
+            <tbody id="r-table"></tbody>
+          </table>
+        </div>
+        <div class="results-actions">
+          <button id="btn-lobby" class="btn primary">回到大厅，开始下一轮</button>
+          <span id="r-wait" class="muted">等待房主开始下一轮…</span>
+        </div>
+      </div>
+
+      <div class="panel chart-panel">
+        <div class="panel-title-row">
+          <h2 class="panel-title">成交走势</h2>
+          <span class="muted tiny" id="chart-stats"></span>
+        </div>
+        <canvas id="chart" height="180"></canvas>
+      </div>
+
+      <div class="panel tape-panel">
+        <h2 class="panel-title">成交记录</h2>
+        <div id="tape" class="tape"></div>
+      </div>
+    </section>
+
+    <!-- Ticket & position -->
+    <section class="right-col">
+      <div class="panel ticket" id="ticket">
+        <h2 class="panel-title">双边报价 <span class="note">提交后替换你所有挂单</span></h2>
+        <div class="quote-grid">
+          <label class="q bid"><span>买量</span><input id="q-bq" inputmode="numeric" value="1"></label>
+          <label class="q bid"><span>买价 Bid</span><input id="q-bp" inputmode="decimal"></label>
+          <label class="q ask"><span>卖价 Ask</span><input id="q-ap" inputmode="decimal"></label>
+          <label class="q ask"><span>卖量</span><input id="q-aq" inputmode="numeric" value="1"></label>
+        </div>
+        <div class="row-actions">
+          <button id="btn-quote" class="btn primary">报价</button>
+          <button id="btn-cancel-all" class="btn">全部撤单</button>
+        </div>
+
+        <h2 class="panel-title sub">单边下单</h2>
+        <div class="single">
+          <input id="o-px" inputmode="decimal" placeholder="价格" aria-label="价格">
+          <input id="o-qty" inputmode="numeric" value="1" aria-label="数量">
+          <button id="btn-buy" class="btn buy">买入</button>
+          <button id="btn-sell" class="btn sell">卖出</button>
+        </div>
+        <label class="check"><input type="checkbox" id="o-ioc"> 立即成交，剩余撤销（IOC）</label>
+        <p class="muted tiny">快捷键：在报价框里按 Enter 提交</p>
+      </div>
+
+      <div class="panel position" id="position"></div>
+
+      <div class="panel">
+        <h2 class="panel-title">我的挂单</h2>
+        <div id="my-orders" class="my-orders"></div>
+      </div>
+
+      <div class="panel">
+        <h2 class="panel-title">我的成交</h2>
+        <div id="my-fills" class="my-fills"></div>
+      </div>
+
+      <div class="panel">
+        <h2 class="panel-title">玩家 <span id="g-count" class="count"></span></h2>
+        <ul id="g-players" class="player-list compact"></ul>
+      </div>
+    </section>
+  </div>
+</main>
+
+<div id="toasts" aria-live="polite"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
