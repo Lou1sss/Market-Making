@@ -85,7 +85,7 @@ def play(seed):
     humans = [room.add_player(f"h{i}") for i in range(rng.randint(1, 4))]
     for h in humans: h.connected = True
     room.update_settings(humans[0], {"contracts": rng.sample(cat, rng.randint(0, min(5, len(cat))))})
-    for _ in range(rng.randint(0, 8)): room.add_bot(humans[0])
+    for _ in range(rng.randint(0, 8)): room.add_bot(humans[0], rng.choice(["easy", "normal", "hard", "mixed"]))
     for rnd in range(2):
         room.start(humans[0])
         where = (seed, market, rnd)

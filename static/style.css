@@ -88,6 +88,7 @@ textarea { height: auto; min-height: 64px; padding: 8px 10px; resize: vertical; 
 .timer { font-family: var(--font-num); font-size: 22px; font-weight: 600; min-width: 4.6ch; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .timer.low { color: var(--ask); animation: pulse 1s ease-in-out infinite; }
 .timer.done { font-family: var(--font-ui); font-size: 18px; }
+.timer.paused { color: var(--warn); }
 @keyframes pulse { 50% { opacity: .55; } }
 .top-right { display: flex; justify-content: flex-end; gap: 8px; }
 
@@ -195,7 +196,11 @@ details.adv .field-row { margin-top: 14px; }
 .plist .x { border: 0; background: none; color: var(--faint); cursor: pointer; font-size: 13px; padding: 2px 4px; }
 .plist .x:hover { color: var(--ask); }
 .bot-row { display: flex; gap: 8px; align-items: center; padding: 10px 14px 14px; border-top: 1px solid var(--line); }
-.bot-row span { font-size: 11.5px; color: var(--muted); margin-left: auto; text-align: right; }
+.bot-row { flex-wrap: wrap; }
+.bot-row .segc button { padding: 0 9px; height: 28px; font-size: 12px; }
+.bot-row > span { font-size: 11.5px; color: var(--muted); margin-left: auto; text-align: right; }
+.badge.lvl-easy { color: var(--bid); border-color: color-mix(in srgb, var(--bid) 45%, transparent); }
+.badge.lvl-hard { color: var(--ask); border-color: color-mix(in srgb, var(--ask) 45%, transparent); }
 .summary { padding: 12px 14px 4px; display: grid; gap: 8px; }
 .summary div { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; } .summary span { color: var(--muted); } .summary b { font-weight: 600; text-align: right; }
 .start-hint { margin: 6px 14px 10px; font-size: 12px; color: var(--muted); }
@@ -400,7 +405,8 @@ details.adv .field-row { margin-top: 14px; }
 .mine-meta { display: flex; gap: 16px; font-size: 11.5px; color: var(--muted); font-family: var(--font-num); }
 .res-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
 .res-actions .btn { height: 38px; padding: 0 16px; }
-.res-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+.res-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
+.res-grid .podium { max-width: 560px; margin: 0 auto; }
 .podium { display: grid; grid-template-columns: 1fr 1.12fr 1fr; align-items: end; gap: 10px; padding: 18px 18px 0; }
 .podium:empty { display: none; }
 .pod { display: grid; justify-items: center; gap: 5px; text-align: center; min-width: 0; }

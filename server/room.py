@@ -18,7 +18,7 @@ import time
 from dataclasses import asdict, dataclass, field
 
 from . import contracts as ct
-from .botbrain import (HERD_RANGE, PACE_RANGE, SPEEDS, event_delay, flow_pressure, make_brain,
+from .botbrain import (HERD_RANGE, LEVEL_NAMES, LEVELS, PACE_RANGE, SPEEDS, event_delay, flow_pressure, make_brain,
                        reaction_delay, restlessness)
 from .engine import BUY, SELL, OrderBook, SubmitResult
 from .events import RATES, EventMarket
@@ -155,6 +155,7 @@ class Player:
     last_seen: float = field(default_factory=time.time)
     role: str = "player"  # player | moderator
     bot: bool = False
+    bot_level: str = "normal"  # easy | normal | hard (bots only)
     pos: dict = field(default_factory=dict)  # contract id -> lots
     cash: dict = field(default_factory=dict)  # contract id -> cash in that contract's ticks
     avg: dict = field(default_factory=dict)  # contract id -> average entry price of the open position (ticks)
@@ -183,6 +184,8 @@ class Room:
         self.phase_ends_at = 0.0
         self.market: RandomSumMarket | FermiMarket | EventMarket | None = None
         self.closing = False  # the closing period after the last phase
+        self.paused_left: float | None = None  # tutorial rooms only: seconds left in the phase while frozen
+        self._paused_at = 0.0
         # post-round review, recorded during the round and shown only after settlement
         self.info_version = 0  # bumps whenever public information changes
         self._fair_cache: dict = {}
@@ -249,8 +252,12 @@ class Room:
         self.dirty = True
         return p
 
-    def add_bot(self, actor: Player) -> None:
+    def add_bot(self, actor: Player, level: str = "normal") -> None:
         self._require_host(actor)
+        if level == "mixed":
+            level = self.rng.choice(LEVEL_NAMES)
+        if level not in LEVEL_NAMES:
+            raise GameError("Unknown bot level")
         if self.status == "running":
             raise GameError("Bots cannot be added during a round")
         if self._custom_question():
@@ -262,6 +269,7 @@ class Room:
         name = next((f"Bot·{n}" for n in BOT_NAMES if f"Bot·{n}" not in used), f"Bot·{len(bots) + 1}")
         p = self.add_player(name)
         p.bot = True
+        p.bot_level = level
         p.connected = True
         self.bot_pace[p.id] = self.rng.uniform(*PACE_RANGE)
         self.bot_herd[p.id] = self.rng.uniform(*HERD_RANGE)
@@ -363,7 +371,7 @@ class Room:
                 if p.bot:
                     p.role = "observer"  # bots sit out custom questions
         now = time.time()
-        self.brains = {p.id: make_brain(self.market, p.index, self.rng, player_id=p.id)
+        self.brains = {p.id: make_brain(self.market, p.index, self.rng, p.bot_level, player_id=p.id)
                        for p in self.players.values() if p.bot and p.role == "player"}
         self._pause_bots(now)
         self.last_trade_at = now
@@ -372,6 +380,7 @@ class Room:
         self.status = "running"
         self.phase = 1
         self.closing = False
+        self.paused_left = None
         self.phase_ends_at = time.time() + s.phase_seconds
         self.events.append((None, {"t": "event", "kind": "start", "round": self.round}))
         self.dirty = True
@@ -380,10 +389,36 @@ class Room:
         self._require_host(actor)
         if self.status != "running":
             raise GameError("No round is running")
+        if self.paused_left is not None:
+            self.set_pause(actor, False)
         self._next_phase()
 
-    def tick_clock(self, now: float) -> None:
+    def set_pause(self, actor: Player, on: bool) -> None:
+        """Tutorial rooms only: freeze the phase timer, news and bots while the player practises a step.
+        Trading itself still works; bot clocks and pending markouts move on by the frozen time."""
+        if not self.settings.tutorial:
+            raise GameError("Only tutorial rooms can pause")
+        self._require_host(actor)
         if self.status != "running":
+            return
+        now = time.time()
+        if on and self.paused_left is None:
+            self.paused_left = max(0.0, self.phase_ends_at - now)
+            self._paused_at = now
+            self.bot_plans = {}
+        elif not on and self.paused_left is not None:
+            gap = now - self._paused_at
+            self.phase_ends_at = now + self.paused_left
+            self.paused_left = None
+            for d in (self.bot_next, self.bot_step_at):
+                for k in d:
+                    d[k] += gap
+            for mk in self._markouts:
+                mk["due"] += gap
+        self.dirty = True
+
+    def tick_clock(self, now: float) -> None:
+        if self.status != "running" or self.paused_left is not None:
             return
         if self.market is not None and self.market.kind == "events" and not self.closing:
             seconds_in = self.settings.phase_seconds - max(0.0, self.phase_ends_at - now)
@@ -475,6 +510,7 @@ class Room:
 
     def _settle(self) -> None:
         assert self.market is not None
+        self.paused_left = None
         self._review_tick(time.time(), final=True)
         self.closing = False
         outcome = self._outcome()
@@ -792,7 +828,7 @@ class Room:
     # Each bot runs on its own clock. When it "thinks" it writes a short plan (cancel a stale bid,
     # post a new one, take a mispriced offer, ...) and carries it out one step at a time.
     def tick_bots(self, now: float) -> None:
-        if self.status != "running" or not self.brains or self.connected_count == 0:
+        if self.status != "running" or not self.brains or self.connected_count == 0 or self.paused_left is not None:
             return
         speed = SPEEDS[self.settings.bot_speed]
         for pid, brain in list(self.brains.items()):
@@ -808,7 +844,7 @@ class Room:
                         self._bot_step(p, step)
                     except GameError:
                         pass
-                    self.bot_step_at[pid] = now + self.rng.uniform(*speed["step"]) * pace
+                    self.bot_step_at[pid] = now + self.rng.uniform(*speed["step"]) * pace * brain.level.react
                 continue
             if now >= self.bot_next.get(pid, 0):
                 restless = restlessness(now - self.last_trade_at)
@@ -824,10 +860,17 @@ class Room:
         if pid not in self.brains:
             return
         pace = self.bot_pace.get(pid, 1.0) * SPEEDS[self.settings.bot_speed]["react"]
-        when = now + event_delay(self.rng, pace)
+        when = now + self._reflex(pid, pace, event_delay)
         if when < self.bot_next.get(pid, math.inf):
             self.bot_next[pid] = when
             self.bot_plans.pop(pid, None)
+
+    def _reflex(self, pid: str, pace: float, slow) -> float:
+        """Delay before a bot reacts to new information: hard bots within about a second, others slower."""
+        level = self.brains[pid].level
+        if level.fast_reflex:
+            return self.rng.uniform(0.4, 1.2) * pace
+        return slow(self.rng, pace * level.react)
 
     def _stir_bots(self, now: float) -> None:
         """A trade just printed. Most bots notice and re-think after their own short delay, so the
@@ -835,7 +878,7 @@ class Room:
         for pid in self.brains:
             if self.rng.random() > 0.75:
                 continue  # not everyone is watching every print
-            pace = self.bot_pace.get(pid, 1.0) * SPEEDS[self.settings.bot_speed]["react"]
+            pace = self.bot_pace.get(pid, 1.0) * SPEEDS[self.settings.bot_speed]["react"] * self.brains[pid].level.react
             when = max(now + event_delay(self.rng, pace), self.bot_last_think.get(pid, 0) + 0.8 * pace)
             if when < self.bot_next.get(pid, math.inf):
                 self.bot_next[pid] = when
@@ -845,7 +888,7 @@ class Room:
         """New round or phase: drop half-done plans; each bot reacts after its own delay."""
         self.bot_plans = {}
         react = SPEEDS[self.settings.bot_speed]["react"]
-        self.bot_next = {pid: now + reaction_delay(self.rng, self.bot_pace.get(pid, 1.0) * react)
+        self.bot_next = {pid: now + self._reflex(pid, self.bot_pace.get(pid, 1.0) * react, reaction_delay)
                          for pid in self.brains}
 
     def _bot_think(self, p: Player, brain) -> list[tuple]:
@@ -854,6 +897,9 @@ class Room:
         listed = [c for c in self.contracts if c.listed]
         est = brain.estimate(listed, self.rng)
         restless = restlessness(now - self.last_trade_at)
+        level = brain.level
+        if level.adapt:
+            self._adapt_spreads(p, brain, est)
         takes, wants, probes, pulls = [], [], [], []
         for c in listed:
             book = self.books[c.id]
@@ -866,14 +912,18 @@ class Room:
             max_t = int((100 if c.bounded else MAX_PRICE) / c.tick)
             bid_t = min(max(0, math.floor(bid / c.tick)), max_t - 1)
             ask_t = min(max(bid_t + 1, math.ceil(ask / c.tick)), max_t)
-            size = min(s.max_order_qty, self.rng.choice((1, 1, 2, 2, 3)))
+            size = min(s.max_order_qty, self.rng.choice(level.sizes))
             room_buy, room_sell = s.max_position - pos, s.max_position + pos
             sd = max(est[c.id][1], c.tick)
             # Someone is offering below what this bot would pay, or bidding above what it would sell for.
+            def take_size(edge):  # hard bots size up with the mispricing
+                return min(s.max_order_qty, max(1, min(5, 1 + int(edge * 4)))) if level.size_by_edge else size
             if ba is not None and ba <= bid_t and room_buy >= 1:
-                takes.append(((bid_t - ba) * c.tick / sd, c, BUY, ba, min(size, room_buy)))
+                edge = (bid_t - ba) * c.tick / sd
+                takes.append((edge, c, BUY, ba, min(take_size(edge), room_buy)))
             if bb is not None and bb >= ask_t and room_sell >= 1:
-                takes.append(((bb - ask_t) * c.tick / sd, c, SELL, bb, min(size, room_sell)))
+                edge = (bb - ask_t) * c.tick / sd
+                takes.append((edge, c, SELL, bb, min(take_size(edge), room_sell)))
             if bb is not None and ba is not None:
                 probes.append((c, BUY if fair >= mid else SELL, ba if fair >= mid else bb, room_buy, room_sell))
             tol = max(1, round(0.25 * (ask_t - bid_t)))
@@ -883,8 +933,14 @@ class Room:
             pulls += [o.id for o in book.player_orders(p.id)
                       if (o.side == BUY and o.price > bid_t + tol) or (o.side == SELL and o.price < ask_t - tol)]
             wants.append((c, bid_t, ask_t, min(size, room_buy), min(size, room_sell), tol))
+        if self.rng.random() >= level.pull_prob:
+            pulls = []  # easy bots often leave yesterday's quotes in the book
         pulled = set(pulls)
         pull_steps = [("cancel", oid) for oid in pulls]
+        if level.arb and self.rng.random() < 0.8:
+            arb = self._parity_steps(p)
+            if arb:
+                return pull_steps + arb
         if takes:
             _, c, side, ticks, qty = max(takes, key=lambda t: t[0])
             mine = [o for o in self.books[c.id].player_orders(p.id) if o.side == side and o.id not in pulled]
@@ -918,6 +974,45 @@ class Room:
                 if touched >= 3:
                     break
         return plan
+
+    def _adapt_spreads(self, p: Player, brain, est: dict) -> None:
+        """Hard bots: if the last few times a quote of theirs was hit the price moved against them,
+        quote wider in that market (someone knows something); relax back as it stops happening."""
+        recent: dict[str, list] = {}
+        for e in self.round_fills.get(p.id, []):
+            if e["maker"] and e["markout"] is not None:
+                recent.setdefault(e["m"], []).append(e["markout"])
+        for cid, (mean, sd) in est.items():
+            xs = recent.get(cid, [])[-6:]
+            if not xs:
+                brain.widen[cid] = max(1.0, brain.widen.get(cid, 1.0) * 0.9)
+                continue
+            avg = sum(xs) / len(xs) / max(sd, 1e-9)
+            brain.widen[cid] = 1.0 + min(1.5, max(0.0, -avg) * 1.5)
+
+    def _parity_steps(self, p: Player) -> list[tuple]:
+        """Three legs that lock in a put-call parity gap, one lot each, if the gap is wide enough."""
+        ids = {c.id: c for c in self.contracts if c.listed}
+        if not {"main", "call", "put"} <= ids.keys():
+            return []
+        main, k = ids["main"], ids["call"].spec.get("k")
+        if k is None or ids["put"].spec.get("k") != k:
+            return []
+        lim = self.settings.max_position
+        t = {(cid, side): self.books[cid].best_other(side, p.id) for cid in ("main", "call", "put") for side in (BUY, SELL)}
+        px = lambda cid, side: None if t[(cid, side)] is None else self.px(ids[cid], t[(cid, side)])
+        sb, sa, cb, ca, pb, pa = px("main", BUY), px("main", SELL), px("call", BUY), px("call", SELL), px("put", BUY), px("put", SELL)
+        thr = max(1.0, 2 * main.tick)
+        room = lambda cid, side: (lim - p.pos.get(cid, 0)) if side == BUY else (lim + p.pos.get(cid, 0))
+        if None not in (sb, ca, pb) and (sb - k) - (ca - pb) > thr:
+            legs = [("main", SELL, t[("main", BUY)]), ("call", BUY, t[("call", SELL)]), ("put", SELL, t[("put", BUY)])]
+        elif None not in (sa, cb, pa) and (cb - pa) - (sa - k) > thr:
+            legs = [("main", BUY, t[("main", SELL)]), ("call", SELL, t[("call", BUY)]), ("put", BUY, t[("put", SELL)])]
+        else:
+            return []
+        if any(room(cid, side) < 1 for cid, side, _ in legs):
+            return []
+        return [("take", cid, side, ticks, 1) for cid, side, ticks in legs]
 
     def _bot_step(self, p: Player, step: tuple) -> None:
         kind = step[0]
@@ -979,6 +1074,7 @@ class Room:
             "phase": self.phase,
             "phase_ends_at": int(self.phase_ends_at * 1000),
             "closing": self.closing,
+            "paused_left": None if self.paused_left is None else int(self.paused_left * 1000),
             "now": int(time.time() * 1000),
             "market": m.describe() if live else None,
             "reveal": m.public_state() if live else None,
@@ -987,6 +1083,7 @@ class Room:
             "trade_count": len(self.trades),
             "players": [
                 {"id": p.id, "name": p.name, "connected": p.connected, "role": p.role, "bot": p.bot,
+                 "level": p.bot_level if p.bot else None,
                  "total_pnl": p.total_pnl, "rounds": p.rounds, "wins": p.wins}
                 for p in sorted(self.players.values(), key=lambda p: p.index)
             ],

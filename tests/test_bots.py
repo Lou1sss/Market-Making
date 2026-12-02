@@ -289,3 +289,82 @@ def test_bots_sit_out_custom_questions():
     assert bot.role == "observer" and not room.brains
     with pytest.raises(GameError):
         room.place_order(bot, "buy", 1, 1)
+
+
+def test_bot_levels_and_mixed(monkeypatch):
+    from server.room import GameError
+    room = Room("LV", Settings.from_dict({"market": "cards"}), seed=3)
+    h = room.add_player("h")
+    for lvl in ("easy", "normal", "hard"):
+        room.add_bot(h, lvl)
+    room.add_bot(h, "mixed")
+    bots = [p for p in room.players.values() if p.bot]
+    assert [b.bot_level for b in bots[:3]] == ["easy", "normal", "hard"] and bots[3].bot_level in ("easy", "normal", "hard")
+    with pytest.raises(GameError):
+        room.add_bot(h, "godlike")
+    roster = room.public_snapshot()["players"]
+    assert {r["level"] for r in roster if r["bot"]} <= {"easy", "normal", "hard"}
+    room.start(h)
+    assert {b.level_name for b in room.brains.values()} >= {"easy", "normal", "hard"}
+
+
+def test_hard_bots_react_fast_and_easy_slow(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    room = Room("RX", Settings.from_dict({"market": "dice"}), seed=5)
+    h = room.add_player("h")
+    for lvl in ("easy",) * 6 + ("hard",) * 6:
+        room.add_bot(h, lvl) if len([p for p in room.players.values() if p.bot]) < 10 else None
+    room.start(h)
+    delays = {lvl: [room.bot_next[p.id] - clock[0] for p in room.players.values() if p.bot and p.bot_level == lvl]
+              for lvl in ("easy", "hard")}
+    assert max(delays["hard"]) <= 1.2 * 1.4 + 1e-9  # within about a second (times personal pace)
+    assert sum(delays["easy"]) / len(delays["easy"]) > 2 * sum(delays["hard"]) / len(delays["hard"])
+
+
+def test_hard_bot_takes_a_parity_gap(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    room = Room("AR", Settings.from_dict({"market": "cards", "count": 5, "contracts": ["call", "put"]}), seed=2)
+    a, b = room.add_player("a"), room.add_player("b")
+    room.add_bot(a, "hard")
+    room.start(a)
+    bot = next(p for p in room.players.values() if p.bot)
+    k = room.contract("call").spec["k"]
+    tc, tp = room.contract("call").tick, room.contract("put").tick
+    room.place_order(a, "buy", k + 10, 1)  # main bid far above k + call − put
+    room.place_order(b, "sell", round(2 / tc) * tc, 1, m="call")
+    room.place_order(b, "buy", round(2 / tp) * tp, 1, m="put")
+    steps = room._parity_steps(bot)
+    assert [(s[1], s[2]) for s in steps] == [("main", "sell"), ("call", "buy"), ("put", "sell")]
+
+
+def test_tutorial_pause_freezes_the_round(monkeypatch):
+    from server import app as appmod
+    from server.room import GameError
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    room = Room("TP", Settings.from_dict(appmod.TUTORIAL_SETTINGS), seed=1)
+    h = room.add_player("h")
+    h.connected = True
+    for _ in range(3):
+        room.add_bot(h, "easy")
+    room.start(h)
+    clock[0] += 10
+    room.set_pause(h, True)
+    left = room.paused_left
+    assert left == pytest.approx(50)
+    trades_before = len(room.trades)
+    for _ in range(4000):  # 1000 s frozen: no phase change, no bot activity
+        clock[0] += 0.25
+        room.tick_bots(clock[0])
+        room.tick_clock(clock[0])
+    assert room.phase == 1 and len(room.trades) == trades_before
+    assert room.public_snapshot()["paused_left"] == int(left * 1000)
+    room.set_pause(h, False)
+    assert room.phase_ends_at - clock[0] == pytest.approx(50)
+    normal = Room("NP", Settings.from_dict({"market": "cards"}), seed=1)
+    nh = normal.add_player("h")
+    normal.start(nh)
+    with pytest.raises(GameError):
+        normal.set_pause(nh, True)  # only tutorial rooms can pause

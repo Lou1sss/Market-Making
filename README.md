@@ -60,8 +60,10 @@ price ladder. None are selected by default.
 
 ## Practice, shortcuts and review
 
-- **Guided tutorial**: "Practice with a guided tutorial" on the home page opens a card round against three slow
-  bots, with step-by-step hints that advance as you trade. Skip it at any time; normal rooms never show it.
+- **Guided tutorial**: "Practice with a guided tutorial" on the home page opens a card round against three slow,
+  easy bots, with step-by-step hints that advance as you trade. The practice steps freeze the round (timer, news
+  and bots) until you've done them; it runs normally again for the steps about phases and the closing period.
+  Skip it at any time; normal rooms never show it and cannot pause.
 - **Keyboard**: with the mouse over a ladder, B buys at the best ask, S sells at the best bid (both immediate or
   cancel), J joins both sides, 1–9 set the size, X cancels that market, C re-centres. Press ? for the list.
 - **Sound**: off by default; the speaker button turns on short cues for your fills, news, phase changes and the
@@ -74,7 +76,19 @@ price ladder. None are selected by default.
 
 ## Bots
 
-The host can add up to 10 bots per room from the lobby. They run on the server at "normal" difficulty.
+The host can add up to 10 bots per room from the lobby, each at a chosen level, or "Mixed" for a random one.
+They run on the server. Every level gets the same information; difficulty is about how they play:
+
+- **Easy**: a noisier opinion, wide quotes, slow, often leaves stale quotes after news, barely manages inventory,
+  follows the crowd. There to be beaten while you learn.
+- **Normal**: the standard bot described below.
+- **Hard**: tight quotes that widen after being picked off, pulls stale quotes and snipes others' within about a
+  second of news, sizes up with its edge, manages inventory firmly, rarely follows the crowd, trades put-call
+  parity gaps.
+
+`python tools/bot_league.py 40` plays rooms of 2 easy, 2 normal and 2 hard bots in every market and prints the
+average points per round by level (last run: hard +41, normal −11, easy −30).
+
 
 - Bots price every contract by Monte Carlo: they sample the unrevealed part from what they know and quote
   around each contract's mean and standard deviation.

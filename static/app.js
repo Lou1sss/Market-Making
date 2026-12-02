@@ -263,7 +263,8 @@ function renderTop() {
   const lobby = p.status === "lobby", settled = p.status === "settled";
   $("g-status").textContent = lobby ? "Lobby · waiting to start" : "";
   $("clock").style.visibility = lobby ? "hidden" : "visible";
-  $("g-phase").innerHTML = lobby ? "" : p.closing ? "<b>Closing</b> · no new information" : `Phase <b>${p.phase}</b> / ${p.settings.phases}`;
+  $("g-phase").innerHTML = lobby ? "" : p.paused_left != null ? `Phase <b>${p.phase}</b> / ${p.settings.phases} · <b>paused for the tutorial</b>`
+    : p.closing ? "<b>Closing</b> · no new information" : `Phase <b>${p.phase}</b> / ${p.settings.phases}`;
   const adv = $("btn-advance");
   adv.hidden = !(me.is_host && p.status === "running");
   const closingSecs = p.settings.closing_seconds;
@@ -292,10 +293,11 @@ function tickClock() {
     return;
   }
   t.classList.remove("done");
-  const leftMs = Math.max(0, p.phase_ends_at - (Date.now() + S.clockOffset));
+  const leftMs = p.paused_left != null ? p.paused_left : Math.max(0, p.phase_ends_at - (Date.now() + S.clockOffset));
   const left = Math.round(leftMs / 1000);
   t.textContent = `${String(Math.floor(left / 60)).padStart(2, "0")}:${String(left % 60).padStart(2, "0")}`;
-  t.classList.toggle("low", left <= 10);
+  t.classList.toggle("low", left <= 10 && p.paused_left == null);
+  t.classList.toggle("paused", p.paused_left != null);
   const seg = document.querySelector("#g-phases .seg.now");
   const total = p.closing ? p.settings.closing_seconds : p.settings.phase_seconds;
   if (seg) seg.style.setProperty("--p", Math.min(100, 100 - (leftMs / 1000 / Math.max(1, total)) * 100) + "%");
@@ -403,10 +405,11 @@ function renderLobby() {
   const nBots = p.players.filter((pl) => pl.bot).length;
   $("bot-row").hidden = !isHost;
   $("btn-add-bot").hidden = custom;
+  $("bot-level").hidden = custom;
   $("btn-add-bot").disabled = nBots >= (p.max_bots || 10) || p.players.length >= p.settings.max_players;
   $("bot-note").textContent = custom
     ? (nBots ? `Bots sit out custom questions (${nBots} watching)` : "Bots cannot play a custom question")
-    : `${nBots} / ${p.max_bots || 10} bots`;
+    : `${nBots} / ${p.max_bots || 10} bots${nBots ? " · " + ["easy", "normal", "hard"].map((l) => [l, p.players.filter((pl) => pl.bot && pl.level === l).length]).filter(([, n]) => n).map(([l, n]) => `${n} ${l}`).join(", ") : ""}`;
   const traders = p.players.length - (custom ? 1 + nBots : 0);
   const n = s.market === "cards" || s.market === "dice" ? s.count : 0;
   const what = s.market === "cards" ? `Sum of ${n} cards` : s.market === "dice" ? `Sum of ${n} d${s.sides}` : s.market === "fermi"
@@ -479,7 +482,7 @@ function renderPlayers(ul, inLobby) {
   const p = S.pub, me = S.me;
   const canKick = inLobby && me.is_host && p.status !== "running";
   setHTML(ul, p.players.map((pl) => {
-    const sub = [pl.id === me.id ? "you" : "", pl.bot ? "bot · normal" : "", pl.role === "moderator" ? "moderating" : "", pl.role === "observer" ? "sitting out" : ""].filter(Boolean).join(" · ");
+    const sub = [pl.id === me.id ? "you" : "", pl.bot ? `bot · ${pl.level || "normal"}` : "", pl.role === "moderator" ? "moderating" : "", pl.role === "observer" ? "sitting out" : ""].filter(Boolean).join(" · ");
     return `<li><span class="dot-on ${pl.connected ? "on" : ""}" title="${pl.connected ? "online" : "offline"}"></span>${avatar(pl)}
       <span class="nm">${esc(shortName(pl.name))}${sub ? `<small>${sub}</small>` : ""}</span>
       ${pl.id === p.host_id ? '<span class="badge host">host</span>' : ""}
@@ -536,8 +539,11 @@ function renderGame(prevStatus) {
   const trader = me.role === "player";
 
   $("strip").hidden = settled;
-  if (!settled) renderMarket();
+  if (!settled) { renderMarket(); S.showDesk = false; }
+  const deskWasHidden = $("desk").hidden;
+  $("desk").hidden = settled && !S.showDesk;  // after settlement the books stay out of the way unless asked for
   syncLadders();
+  if (deskWasHidden && !$("desk").hidden) layoutLadders();  // widths were 0 while hidden
   for (const lad of S.ladders.values()) lad.render();
   flashTrades();
   renderTicketMarkets();
@@ -1388,7 +1394,7 @@ function renderResults() {
   const hasReview = !!me.review;
   const actions = `<div class="res-actions">${me.is_host ? '<button class="btn primary" data-action="lobby">Back to the lobby</button>' : '<span class="muted-sm">Waiting for the host to start the next round…</span>'}
     ${hasReview ? `<button class="btn" data-action="review" aria-expanded="${!$("review").hidden}">${$("review").hidden ? "Open full review" : "Hide full review"}</button>` : ""}
-    <button class="btn" data-action="trades">See the trades</button></div>`;
+    <button class="btn" data-action="trades" aria-expanded="${!!S.showDesk}">${S.showDesk ? "Hide the final books and trades" : "Show the final books and trades"}</button></div>`;
   if (mine) {
     const by = mine.by_market || {};
     const ids = Object.keys(by);
@@ -1421,7 +1427,7 @@ function renderResults() {
   setHTML($("r-table"), R.map((r) => {
     const pl = byId.get(r.id) || { name: r.name, bot: r.bot };
     return `<tr class="${r.id === me.id ? "me" : ""}"><td>${r.rank}</td>
-      <td><span class="pl">${avatar(pl)}${esc(shortName(r.name))}${r.bot ? ' <span class="badge">bot</span>' : ""}${r.id === me.id ? ' <span class="badge host">you</span>' : ""}</span></td>
+      <td><span class="pl">${avatar(pl)}${esc(shortName(r.name))}${r.bot ? ` <span class="badge lvl-${esc(pl.level || "normal")}">${esc(pl.level || "normal")} bot</span>` : ""}${r.id === me.id ? ' <span class="badge host">you</span>' : ""}</span></td>
       <td class="${signCls(r.pnl)}">${fmtSigned(r.pnl, 1) || "0.0"}</td><td class="${signCls(pl.total_pnl)}">${fmtSigned(pl.total_pnl, 1) || "0.0"}</td><td>${r.volume}</td></tr>`;
   }).join("") || '<tr><td></td><td colspan="4" style="color:var(--muted)">Nobody traded this round</td></tr>');
   renderBotReview();
@@ -1439,7 +1445,7 @@ function parityApplies(p) {
 
 function reviewSummaryHTML(rv, p) {
   if (!rv) return "";
-  if (!rv.fills.length) return `<p class="muted-sm" style="margin:0">You did not trade this round, so there is nothing to review.</p>`;
+  if (!rv.fills.length) return "";  // "You did not trade this round" is already said above
   const mid = p.market.kind === "fermi";
   const tiles = [
     [mid ? "Edge vs mid" : "Edge", rv.edge, "Judgement: what your trades were worth when you made them"],
@@ -1587,7 +1593,11 @@ $("results").addEventListener("click", (e) => {
   const a = e.target.closest("[data-action]");
   if (!a) return;
   if (a.dataset.action === "lobby") send({ t: "lobby" });
-  if (a.dataset.action === "trades") { showTab("tape"); $("tabs").scrollIntoView({ behavior: "smooth", block: "center" }); }
+  if (a.dataset.action === "trades") {
+    S.showDesk = !S.showDesk;
+    renderGame(S.pub.status);
+    if (S.showDesk) { showTab("tape"); $("desk").scrollIntoView({ behavior: "smooth", block: "start" }); }
+  }
   if (a.dataset.action === "review") {
     $("review").hidden = !$("review").hidden;
     a.textContent = $("review").hidden ? "Open full review" : "Hide full review";
@@ -1615,7 +1625,8 @@ function renderBotReview() {
     const [s0, , s2] = r.history[0], [e0, , e2] = r.history.at(-1);
     const hit = e0 <= v && v <= e2;
     const why = hit ? "✓ hit" : v < e0 ? "✗ too high" : "✗ too low";
-    return `<div class="ci-row"><span>${esc(shortName(r.name))}</span>
+    const lvl = p.players.find((pl) => pl.name === r.name)?.level;
+    return `<div class="ci-row"><span>${esc(shortName(r.name))}${lvl ? ` <small class="muted-sm">${esc(lvl)}</small>` : ""}</span>
       <span class="ci-track" title="Start ${sig(s0)}–${sig(s2)}; end ${sig(e0)}–${sig(e2)}"><i class="w" style="${span(s0, s2)}"></i><i class="n" style="${span(e0, e2)}"></i><i class="truth" style="left:${pct(v)}"></i></span>
       <small>${sig(e0)}–${sig(e2)} <b class="${hit ? "hit" : "miss"}">${why}</b></small></div>`;
   }).join("");
@@ -1629,15 +1640,15 @@ function renderBotReview() {
 const COACH = [
   { text: "Welcome to the practice room. Three slow bots will trade against you on the sum of 5 cards. Press Start round when you're ready.",
     wait: "Waiting for you to start the round", done: (p) => p.status !== "lobby" },
-  { text: "This is the price ladder. Prices run down the middle; buyers' bids sit on the left in green, sellers' asks on the right in red. The rows with a coloured edge are the best bid and the best ask.",
+  { freeze: true, text: "This is the price ladder. Prices run down the middle; buyers' bids sit on the left in green, sellers' asks on the right in red. The rows with a coloured edge are the best bid and the best ask.",
     next: true },
-  { text: "Post a bid: click the left half of a row a little below the best bid. It rests in the book until someone sells to you.",
+  { freeze: true, text: "Post a bid: click the left half of a row a little below the best bid. It rests in the book until someone sells to you.",
     wait: "Waiting for your bid", done: (p, me) => me.orders.some((o) => o.side === "buy") },
-  { text: "Your order shows as a blue tag in the My bids column. Click the tag to cancel it.",
+  { freeze: true, text: "Your order shows as a blue tag in the My bids column. Click the tag to cancel it.",
     wait: "Waiting for you to cancel", done: (p, me) => !me.orders.some((o) => o.side === "buy") },
-  { text: "Now buy right away: hover over the ladder and press B. That buys at the best ask, the cheapest price someone is selling at.",
+  { freeze: true, text: "Now buy right away: hover over the ladder and press B. That buys at the best ask, the cheapest price someone is selling at.",
     wait: "Waiting for a trade", done: (p, me, base) => me.fills.length > base.fills },
-  { text: "Your position and average entry price now show in the ladder header and in Marked P&L on the right; the dashed AVG line marks your average on the ladder.",
+  { freeze: true, text: "Your position and average entry price now show in the ladder header and in Marked P&L on the right; the dashed AVG line marks your average on the ladder.",
     next: true },
   { text: "When the phase timer runs out, one card turns over at the top. Use it to rethink what the sum is worth and move your quotes: orders are not cancelled for you.",
     wait: "Waiting for the next phase", done: (p) => p.phase >= 2 || p.closing || p.status === "settled" },
@@ -1656,7 +1667,7 @@ function renderCoach() {
   const p = S.pub, me = S.me, box = $("coach");
   if (!p || !p.settings.tutorial || me.role !== "player") { box.hidden = true; return; }
   const { key, st } = coachState();
-  if (st.done) { box.hidden = true; return; }
+  if (st.done) { box.hidden = true; syncFreeze(false); return; }
   let step = COACH[st.step];
   // advance through any steps whose goal is already met
   while (step && step.done && step.done(p, me, st.base || { fills: me.fills.length })) {
@@ -1666,13 +1677,30 @@ function renderCoach() {
   }
   if (!st.base) st.base = { fills: me.fills.length };
   store.set(key, st);
-  if (!step) { box.hidden = true; return; }
+  if (!step) { box.hidden = true; syncFreeze(false); return; }
   box.hidden = false;
+  // Practice steps freeze the round (timer, news and bots) once the market has a bid and an offer.
+  const main = (p.markets || [])[0];
+  const open = main && main.best_bid != null && main.best_ask != null;
+  const freezing = !!step.freeze && p.status === "running" && (open || p.paused_left != null);
   $("coach-step").textContent = `Tutorial · step ${st.step + 1} of ${COACH.length}`;
   setHTML($("coach-text"), esc(step.text));
-  $("coach-wait").textContent = step.wait || "";
+  $("coach-wait").textContent = step.freeze && p.status === "running" && !freezing ? "Waiting for the market to open…"
+    : freezing ? (step.wait ? step.wait + " · round paused" : "Round paused while you read") : (step.wait || "");
+  syncFreeze(freezing);
   $("coach-next").hidden = !(step.next || step.finish);
   $("coach-next").textContent = step.finish ? "Finish" : "Next";
+}
+
+let freezeSent = null;
+function syncFreeze(on) {
+  const p = S.pub;
+  if (!p || !p.settings.tutorial || !S.me?.is_host || p.status !== "running") { freezeSent = null; return; }
+  const paused = p.paused_left != null;
+  if (on === paused) { freezeSent = null; return; }
+  if (freezeSent === on) return;  // already asked; wait for the server's answer
+  freezeSent = on;
+  send({ t: "pause", on });
 }
 
 $("coach-next").addEventListener("click", () => {
@@ -1687,6 +1715,7 @@ $("coach-skip").addEventListener("click", () => {
   const { key, st } = coachState();
   st.done = true;
   store.set(key, st);
+  syncFreeze(false);
   renderCoach();
 });
 
@@ -1756,7 +1785,22 @@ $("btn-start").addEventListener("click", () => {
   send({ t: "start" });
 });
 $("btn-advance").addEventListener("click", () => send({ t: "advance" }));
-$("btn-add-bot").addEventListener("click", () => send({ t: "add_bot" }));
+S.botLevel = ["easy", "normal", "hard", "mixed"].includes(store.get("mm:botLevel")) ? store.get("mm:botLevel") : "normal";
+$("btn-add-bot").addEventListener("click", () => send({ t: "add_bot", level: S.botLevel }));
+$("bot-level").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-level]");
+  if (!b) return;
+  S.botLevel = b.dataset.level;
+  store.set("mm:botLevel", S.botLevel);
+  renderBotLevel();
+});
+function renderBotLevel() {
+  document.querySelectorAll("#bot-level [data-level]").forEach((b) => {
+    b.classList.toggle("on", b.dataset.level === S.botLevel);
+    b.setAttribute("aria-checked", String(b.dataset.level === S.botLevel));
+  });
+}
+renderBotLevel();
 $("btn-quote").addEventListener("click", submitQuote);
 $("t-market").addEventListener("change", (e) => setActive(e.target.value));
 $("btn-cancel-all").addEventListener("click", () => send({ t: "cancel_all" }));

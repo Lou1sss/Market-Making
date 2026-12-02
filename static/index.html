@@ -135,7 +135,15 @@
     <div class="box">
       <div class="box-h"><h3>Players</h3><span class="num muted-sm" id="lobby-count"></span></div>
       <ul class="plist" id="lobby-players"></ul>
-      <div class="bot-row" id="bot-row" hidden><button id="btn-add-bot" class="btn">+ Add a bot</button><span id="bot-note"></span></div>
+      <div class="bot-row" id="bot-row" hidden>
+        <div class="segc" id="bot-level" role="radiogroup" aria-label="Bot difficulty">
+          <button type="button" data-level="easy" title="Noisy, wide quotes, slow to pull stale orders">Easy</button>
+          <button type="button" data-level="normal" title="The standard bot">Normal</button>
+          <button type="button" data-level="hard" title="Same information, sharper play: tight quotes, fast reactions, sizes with its edge">Hard</button>
+          <button type="button" data-level="mixed" title="Each new bot gets a random level">Mixed</button>
+        </div>
+        <button id="btn-add-bot" class="btn">+ Add a bot</button><span id="bot-note"></span>
+      </div>
     </div>
     <div class="box">
       <div class="box-h"><h3>This round</h3></div>
@@ -176,6 +184,7 @@
       <details class="box rv"><summary><h3>Trade quality</h3><span class="muted-sm" id="rv-trades-note"></span></summary><div class="rv-body" id="rv-trades"></div></details>
       <details class="box rv" id="rv-markout-box"><summary><h3>After your quotes were hit</h3><span class="muted-sm">where the mid was 10 s later</span></summary><div class="rv-body" id="rv-markout"></div></details>
       <details class="box rv" id="rv-arbs-box"><summary><h3>Parity gaps</h3><span class="muted-sm">Call − Put versus main − strike</span></summary><div class="rv-body" id="rv-arbs"></div></details>
+      <details class="box rv" id="bot-review" hidden><summary><h3>Bot review · 90% interval</h3><span class="muted-sm">light: start · dark: end · line: truth</span></summary><div class="ci" id="bot-review-rows"></div></details>
     </div>
     <div class="res-grid">
       <div class="box">
@@ -183,14 +192,10 @@
         <div class="podium" id="r-podium"></div>
         <div class="table-wrap"><table class="rtable"><thead><tr><th>#</th><th>Player</th><th>Round</th><th>Total</th><th>Volume</th></tr></thead><tbody id="r-table"></tbody></table></div>
       </div>
-      <details class="box rv" id="bot-review" hidden>
-        <summary><h3>Bot review · 90% interval</h3><span class="muted-sm">light: start · dark: end · line: truth</span></summary>
-        <div class="ci" id="bot-review-rows"></div>
-      </details>
     </div>
   </section>
 
-  <div class="desk">
+  <div class="desk" id="desk">
     <div class="ladders-col">
       <div id="ladders" class="ladders"></div>
       <p class="ladder-help">Click the <span class="pos">left</span> half of a row to bid there and the <span class="neg">right</span> half to offer;

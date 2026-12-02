@@ -43,14 +43,36 @@ class Level:
     quote_k: float  # quoted half-spread, in (effective) standard deviations
     sum_opinion: float  # card/dice bots: personal bias, in standard deviations, redrawn each phase
     herd: float  # how far recent one-sided order flow moves a bot's fair value, in (effective) std devs
+    # behaviour (difficulty is about play, never about extra information)
+    skew: float = 0.8  # how hard quotes lean against inventory
+    pull_prob: float = 1.0  # chance a decision starts by pulling quotes the new information made stale
+    react: float = 1.0  # multiplier on reaction delays (lower = quicker)
+    sizes: tuple = (1, 1, 2, 2, 3)  # lots per order
+    fast_reflex: bool = False  # after a reveal or news: re-think within about a second (pull, then snipe)
+    adapt: bool = False  # widen quotes after being picked off (adverse selection)
+    size_by_edge: bool = False  # take more lots when the mispricing is bigger
+    arb: bool = False  # trade put-call parity gaps
 
 
 LEVELS = {
-    # ~2/3 of opening guesses land within x/÷3 of the truth; a few are off by 10x.
+    # Easy: a noisy opinion, wide quotes, slow, often forgets to pull stale quotes after news, barely
+    # manages inventory and follows the crowd. Leaves money on the table for a learner to pick up.
+    "easy": Level(init_sigma=math.log(4), signal_sigma=math.log(3.5), market_sigma=math.log(1.6),
+                  max_market_weight=0.25, quote_k=0.6, sum_opinion=0.8, herd=1.8,
+                  skew=0.15, pull_prob=0.3, react=1.5, sizes=(1, 1, 2)),
+    # Normal: the original bot. ~2/3 of opening guesses land within x/÷3 of the truth; a few are off by 10x.
     # Tuned by simulation (6 bots, 4 phases): the mid starts ~1.4x off the answer and narrows each phase.
     "normal": Level(init_sigma=math.log(3), signal_sigma=math.log(2.5), market_sigma=math.log(1.6),
                     max_market_weight=0.35, quote_k=0.35, sum_opinion=0.3, herd=1.2),
+    # Hard: the same information as Normal, better play. Tight quotes that widen after being picked off,
+    # pulls stale quotes and snipes others' within about a second of news, sizes up with the edge,
+    # manages inventory firmly, rarely follows the crowd, trades parity gaps.
+    "hard": Level(init_sigma=math.log(3), signal_sigma=math.log(2.5), market_sigma=math.log(1.6),
+                  max_market_weight=0.35, quote_k=0.25, sum_opinion=0.15, herd=0.4,
+                  skew=1.2, react=0.7, sizes=(1, 2, 2, 3), fast_reflex=True, adapt=True,
+                  size_by_edge=True, arb=True),
 }
+LEVEL_NAMES = ("easy", "normal", "hard")
 
 
 class Pricing:
@@ -59,6 +81,7 @@ class Pricing:
 
     N_SAMPLES = 200
     mid_weight = 0.25  # how much a bot leans on each contract's market mid
+    widen: dict = {}  # contract id -> spread multiplier after being picked off (hard bots); set per brain
 
     def sample(self, rng: random.Random, k: int) -> list:  # pragma: no cover - implemented by subclasses
         raise NotImplementedError
@@ -86,8 +109,8 @@ class Pricing:
             fair = (1 - self.mid_weight) * fair + self.mid_weight * mid
         if c.bounded:
             fair = min(100.0, max(0.0, fair))
-        half = max(self.level.quote_k * sd * (1 - 0.4 * restless), c.tick)
-        shift = skew_frac * half * 0.8  # lean against inventory
+        half = max(self.level.quote_k * sd * (1 - 0.4 * restless) * self.widen.get(c.id, 1.0), c.tick)
+        shift = skew_frac * half * self.level.skew  # lean against inventory
         return fair - half - shift, fair + half - shift, fair
 
 
@@ -137,8 +160,8 @@ class FermiBrain(Pricing):
             return super().contract_quote(c, est, mid, push, skew_frac, restless)
         # the answer itself: quote in log space around the belief, partly trusting the market
         f, h = self.quote_params(mid, push)
-        h *= 1 - 0.4 * restless
-        shift = skew_frac * h * 0.8
+        h *= (1 - 0.4 * restless) * self.widen.get(c.id, 1.0)
+        shift = skew_frac * h * self.level.skew
         return self.from_space(f - h - shift), self.from_space(f + h - shift), self.from_space(f)
 
     def apply_bounds(self, lo: float | None, hi: float | None) -> None:
@@ -369,9 +392,13 @@ class EventBrain(Pricing):
 
 
 def make_brain(market, player_index: int, rng: random.Random, level_name: str = "normal", player_id: str = ""):
-    level = LEVELS[level_name]
+    level = LEVELS.get(level_name, LEVELS["normal"])
     if market.kind == "fermi":
-        return FermiBrain(market, rng, level)
-    if market.kind == "events":
-        return EventBrain(market, player_id, rng, level)
-    return SumBrain(market, player_index, rng, level)
+        brain = FermiBrain(market, rng, level)
+    elif market.kind == "events":
+        brain = EventBrain(market, player_id, rng, level)
+    else:
+        brain = SumBrain(market, player_index, rng, level)
+    brain.widen = {}
+    brain.level_name = level_name if level_name in LEVELS else "normal"
+    return brain

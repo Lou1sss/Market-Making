@@ -161,7 +161,7 @@ def handle(conn: Conn, msg: dict) -> None:
         host = room.add_player(msg.get("name", ""))
         if settings.tutorial:
             for _ in range(3):
-                room.add_bot(host)
+                room.add_bot(host, "easy")  # the tutorial plays against easy bots
         bind(conn, room, host)
         return
     if t == "join":
@@ -195,7 +195,9 @@ def handle(conn: Conn, msg: dict) -> None:
     elif t == "lobby":
         room.back_to_lobby(p)
     elif t == "add_bot":
-        room.add_bot(p)
+        room.add_bot(p, str(msg.get("level") or "normal"))
+    elif t == "pause":
+        room.set_pause(p, bool(msg.get("on")))
     elif t == "kick":
         room.remove_player(p, str(msg.get("player_id", "")))
     else:
