@@ -48,13 +48,14 @@ class SubmitResult:
 
 
 class OrderBook:
-    def __init__(self) -> None:
+    def __init__(self, ids: "itertools.count | None" = None) -> None:
+        """ids: share one order-id sequence across several books so ids are unique per room."""
         self._levels: dict[str, dict[int, deque[Order]]] = {BUY: {}, SELL: {}}
         # Sorted ascending. Best bid = last element, best ask = first element.
         self._prices: dict[str, list[int]] = {BUY: [], SELL: []}
         self.orders: dict[int, Order] = {}
         self._by_player: dict[str, set[int]] = {}
-        self._order_ids = itertools.count(1)
+        self._order_ids = ids if ids is not None else itertools.count(1)
         self._trade_ids = itertools.count(1)
 
     # ---- queries -------------------------------------------------------
@@ -63,6 +64,14 @@ class OrderBook:
         if not prices:
             return None
         return prices[-1] if side == BUY else prices[0]
+
+    def best_other(self, side: str, player_id: str) -> int | None:
+        """Best price on a side, ignoring levels made up only of this player's own orders."""
+        prices = self._prices[side]
+        for p in (reversed(prices) if side == BUY else prices):
+            if any(o.player_id != player_id for o in self._levels[side][p]):
+                return p
+        return None
 
     def levels(self, side: str, depth: int = 20) -> list[tuple[int, int, int]]:
         """[(price_ticks, total_qty, order_count)] best first."""

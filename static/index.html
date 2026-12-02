@@ -1,210 +1,217 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>做市场 · Market Making Game</title>
+<title>Market Making · A multiplayer trading game</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap">
+<script>
+  // Theme before first paint: a saved choice, else the system setting.
+  (function () {
+    var t = null;
+    try { t = JSON.parse(localStorage.getItem("mm:theme")); } catch (e) { /* ignore */ }
+    if (t !== "light" && t !== "dark") t = window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+    document.documentElement.dataset.theme = t;
+  })();
+</script>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<div id="conn-banner" hidden>正在连接服务器…</div>
+<div id="conn-banner" hidden>Connecting to the server…</div>
+
+<!-- ============ TOP BAR (lobby + game) ============ -->
+<header class="topbar" id="topbar" hidden>
+  <div class="brand">
+    <span class="logo">Market Making<i>.</i></span>
+    <span class="chip" id="g-code"></span>
+    <span class="chip" id="g-round"></span>
+    <span class="status-word" id="g-status"></span>
+  </div>
+  <div class="clock" id="clock">
+    <div class="phases" id="g-phases"></div>
+    <span class="phase-label" id="g-phase"></span>
+    <span class="timer" id="g-timer">--:--</span>
+  </div>
+  <div class="top-right">
+    <button id="btn-advance" class="btn" hidden>Next phase<span class="wide-only">&nbsp;→</span></button>
+    <button class="btn icon" data-theme-toggle title="Switch light / dark" aria-label="Switch light or dark theme">◐</button>
+  </div>
+</header>
 
 <!-- ============ HOME ============ -->
 <main id="view-home" class="home" hidden>
   <section class="home-hero">
-    <p class="eyebrow">多人做市游戏</p>
-    <h1 class="logo">做市场<span class="logo-tick">.</span></h1>
-    <p class="lede">所有人在同一个订单簿上自由报买价、卖价和数量。标的价值一开始没人知道，信息会一点点揭晓，最后按真实值结算盈亏。</p>
+    <p class="eyebrow">A multiplayer trading game</p>
+    <h1 class="home-logo">Market Making<i>.</i></h1>
+    <p class="lede">Everyone trades one order book: post bids and offers at any price and size. Nobody knows what the
+      thing is worth at the start. Information comes out bit by bit, and every position settles at the true value.</p>
     <div class="ticker" aria-hidden="true">
       <span class="t-bid">BID 54 × 5</span><span class="t-sep">|</span><span class="t-ask">57 × 3 ASK</span>
     </div>
   </section>
 
   <section class="home-card">
-    <label class="field">
-      <span>你的昵称</span>
-      <input id="home-name" maxlength="20" autocomplete="nickname" placeholder="例如：Alice">
+    <label class="fld">
+      <span>Your name</span>
+      <input id="home-name" maxlength="20" autocomplete="nickname" placeholder="e.g. Alice">
     </label>
-    <div class="home-actions">
-      <button id="btn-create" class="btn primary">创建房间</button>
-      <div class="join-row">
-        <input id="home-code" maxlength="4" placeholder="房间码" autocomplete="off" aria-label="房间码">
-        <button id="btn-join" class="btn">加入</button>
-      </div>
+    <button id="btn-create" class="btn primary big">Create a room</button>
+    <div class="join-row">
+      <input id="home-code" maxlength="4" placeholder="Room code" autocomplete="off" aria-label="Room code">
+      <button id="btn-join" class="btn">Join</button>
     </div>
     <p id="home-error" class="form-error" hidden></p>
     <details class="rules">
-      <summary>玩法说明</summary>
+      <summary>How to play</summary>
       <ul>
-        <li><b>标的</b>：几张牌或几个骰子的点数之和，或一道估算题的答案。</li>
-        <li><b>报价</b>：任何人都可以挂买单（bid）和卖单（ask），自己选价格和数量。价格优先、时间优先撮合。</li>
-        <li><b>信息</b>：随机标的下，每个人私下能看到其中一张牌或一个骰子。每进入新阶段会公开翻开一部分；估算题每阶段公开一条提示。</li>
-        <li><b>结算</b>：盈亏 = 现金 + 持仓 × 结算值。买低于真实值、卖高于真实值就赚钱。</li>
+        <li><b>The underlying</b> is the sum of a few cards or dice, the answer to an estimation question, or a
+          stock from 0 to 100 that moves on random news. The host can add sub-markets on the same outcome:
+          statistics, calls, puts and binaries. Each market gets its own price ladder.</li>
+        <li><b>Quoting.</b> Anyone can post bids and offers at any price and size. Orders match by price, then time.</li>
+        <li><b>Information.</b> Every phase reveals something new: a card or die, a narrower hint, or a news item.
+          Orders are not cancelled for you, so pull stale quotes yourself.</li>
+        <li><b>Scoring.</b> Each market scores multiplier × (settlement − trade price) × lots. The multiplier makes
+          one lot carry about 10 points of risk in every market. Buy below the true value and sell above it.</li>
       </ul>
     </details>
   </section>
 </main>
 
 <!-- ============ LOBBY ============ -->
-<main id="view-lobby" class="lobby" hidden>
-  <header class="lobby-head">
-    <div>
-      <p class="eyebrow">房间码</p>
-      <h1 class="room-code" id="lobby-code">----</h1>
-    </div>
-    <div class="share">
-      <input id="share-link" readonly aria-label="邀请链接">
-      <button id="btn-copy" class="btn">复制邀请链接</button>
-    </div>
-  </header>
-
-  <div class="lobby-grid">
-    <section class="panel">
-      <h2 class="panel-title">玩家 <span id="lobby-count" class="count"></span></h2>
-      <ul id="lobby-players" class="player-list"></ul>
+<main id="view-lobby" class="wrap lobby" hidden>
+  <div class="lobby-main">
+    <section class="room-hero">
+      <div><div class="eyebrow">Room code</div><div class="room-code" id="lobby-code">----</div></div>
+      <div class="share"><input id="share-link" readonly aria-label="Invite link"><button id="btn-copy" class="btn primary">Copy invite link</button></div>
     </section>
 
-    <section class="panel">
-      <h2 class="panel-title">本轮设置 <span id="settings-note" class="note"></span></h2>
-      <form id="settings-form" autocomplete="off">
-        <div class="seg" role="radiogroup" aria-label="标的类型">
-          <button type="button" data-market="cards">扑克牌之和</button>
-          <button type="button" data-market="dice">骰子之和</button>
-          <button type="button" data-market="fermi">估算题</button>
-        </div>
-        <div id="settings-fields" class="fields"></div>
-      </form>
-      <div class="lobby-start">
-        <p id="start-hint" class="muted"></p>
-        <button id="btn-start" class="btn primary big">开始本轮</button>
+    <section class="step" id="step-market">
+      <div class="step-h"><span class="step-n">1</span><h2>Choose the underlying</h2><span class="aside" id="settings-note"></span></div>
+      <div class="pick" id="pick">
+        <button type="button" class="opt" data-market="cards"><span class="ico">♠</span><b>Card sum</b><span>Draw a few cards; one turns over each phase</span></button>
+        <button type="button" class="opt" data-market="dice"><span class="ico">⚄</span><b>Dice sum</b><span>Roll a few dice; one is revealed each phase</span></button>
+        <button type="button" class="opt" data-market="fermi"><span class="ico">≈</span><b>Estimation</b><span>Estimate a number; each phase adds a narrower hint</span></button>
+        <button type="button" class="opt" data-market="events"><span class="ico">⚡</span><b>News-driven stock</b><span>A 0–100 stock that moves on random news</span></button>
       </div>
-      <p id="lobby-error" class="form-error" hidden></p>
+      <div class="field-row" id="market-fields"></div>
+    </section>
+
+    <section class="step" id="step-contracts">
+      <div class="step-h"><span class="step-n">2</span><h2>Sub-markets</h2><span class="aside" id="cp-note"></span></div>
+      <div class="presets" id="cp-presets"></div>
+      <div id="cp-groups"></div>
+      <div class="picked" id="cp-picked"></div>
+    </section>
+
+    <section class="step" id="step-rules">
+      <div class="step-h"><span class="step-n">3</span><h2>Pace and rules</h2></div>
+      <div class="field-row" id="rule-fields"></div>
+      <details class="adv" id="adv">
+        <summary>Advanced settings</summary>
+        <div class="field-row" id="adv-fields"></div>
+      </details>
     </section>
   </div>
+
+  <aside class="lobby-side">
+    <div class="box">
+      <div class="box-h"><h3>Players</h3><span class="num muted-sm" id="lobby-count"></span></div>
+      <ul class="plist" id="lobby-players"></ul>
+      <div class="bot-row" id="bot-row" hidden><button id="btn-add-bot" class="btn">+ Add a bot</button><span id="bot-note"></span></div>
+    </div>
+    <div class="box">
+      <div class="box-h"><h3>This round</h3></div>
+      <div class="summary" id="summary"></div>
+      <p class="start-hint" id="start-hint"></p>
+      <button id="btn-start" class="btn primary start">Start round</button>
+    </div>
+  </aside>
 </main>
 
 <!-- ============ GAME ============ -->
-<main id="view-game" class="game" hidden>
-  <header class="game-bar">
-    <div class="bar-left">
-      <span class="logo small">做市场<span class="logo-tick">.</span></span>
-      <span class="chip" id="g-code"></span>
-      <span class="chip" id="g-round"></span>
+<main id="view-game" class="wrap game" hidden>
+  <section class="strip" id="strip">
+    <div class="q">
+      <div class="eyebrow" id="m-kind"></div>
+      <div class="title" id="m-title"></div>
+      <div class="detail" id="m-detail"></div>
     </div>
-    <div class="bar-mid">
-      <span id="g-phase" class="phase"></span>
-      <span id="g-timer" class="timer">--:--</span>
+    <div class="reveal" id="m-reveal"></div>
+    <div class="stats" id="m-stats"></div>
+    <div class="private" id="m-private" hidden></div>
+  </section>
+
+  <!-- results (after settlement) -->
+  <section class="results" id="results" hidden>
+    <div class="res-hero">
+      <div class="box settle">
+        <div class="eyebrow" id="r-eyebrow"></div>
+        <div class="big" id="r-value"></div>
+        <div class="eq" id="r-note"></div>
+        <div class="vchips" id="r-values"></div>
+      </div>
+      <div class="box mine" id="r-mine"></div>
     </div>
-    <div class="bar-right" id="host-controls">
-      <button id="btn-advance" class="btn small">进入下一阶段</button>
+    <div class="res-grid">
+      <div class="box">
+        <div class="box-h"><h3>Leaderboard</h3><span class="muted-sm num" id="r-sum"></span></div>
+        <div class="podium" id="r-podium"></div>
+        <div class="table-wrap"><table class="rtable"><thead><tr><th>#</th><th>Player</th><th>Round</th><th>Total</th><th>Volume</th></tr></thead><tbody id="r-table"></tbody></table></div>
+      </div>
+      <div class="box" id="bot-review" hidden>
+        <div class="box-h"><h3>Bot review · 90% interval</h3><span class="muted-sm">light: start · dark: end · line: truth</span></div>
+        <div class="ci" id="bot-review-rows"></div>
+      </div>
     </div>
-  </header>
+  </section>
 
   <div class="desk">
-    <!-- Order book ladder -->
-    <section class="panel ladder-panel">
-      <div class="panel-title-row">
-        <h2 class="panel-title">订单簿</h2>
-        <label class="take-qty">点击吃单数量 <input id="take-qty" value="1" inputmode="numeric"></label>
-      </div>
-      <div class="ladder-head"><span>我的</span><span>价格</span><span>数量</span><span>单数</span></div>
-      <div id="ladder-asks" class="ladder asks"></div>
-      <div id="ladder-mid" class="ladder-mid"></div>
-      <div id="ladder-bids" class="ladder bids"></div>
-      <p class="muted tiny">点卖单行 = 以该价买入；点买单行 = 以该价卖出（立即成交，剩余不挂）。</p>
-    </section>
+    <div class="ladders-col">
+      <div id="ladders" class="ladders"></div>
+      <p class="ladder-help">Click the <span class="pos">left</span> half of a row to bid there and the <span class="neg">right</span> half to offer;
+        crossing the other side trades at once. Click one of your orders to cancel it, or <b>right-click</b> a price to cancel
+        everything you have there. With the mouse over a ladder, <kbd>X</kbd> cancels that market and <kbd>C</kbd> re-centres it.</p>
+    </div>
+    <aside class="side">
+      <div class="box" id="pnl-panel"></div>
 
-    <!-- Market info -->
-    <section class="center-col">
-      <div class="panel market-panel">
-        <p class="eyebrow" id="m-kind"></p>
-        <h2 class="market-title" id="m-title"></h2>
-        <p class="muted" id="m-detail"></p>
-        <div id="m-items" class="items"></div>
-        <div id="m-private" class="private"></div>
-        <ol id="m-hints" class="hints"></ol>
-      </div>
-
-      <div id="results" class="panel results" hidden>
-        <div class="settle-head">
-          <div>
-            <p class="eyebrow">结算值</p>
-            <p class="settle-value" id="r-value"></p>
-            <p class="muted" id="r-note"></p>
+      <div class="box" id="ticket">
+        <div class="box-h"><h3>Order ticket</h3><button class="link-btn" id="btn-cancel-all" title="Cancel your orders in every market">Cancel all</button></div>
+        <div class="ticket">
+          <select id="t-market" aria-label="Market"></select>
+          <div class="two">
+            <label class="fld b"><span>Bid price</span><input id="q-bp" inputmode="decimal"></label>
+            <label class="fld a"><span>Ask price</span><input id="q-ap" inputmode="decimal"></label>
+            <label class="fld"><span>Bid size</span><input id="q-bq" inputmode="numeric" value="1"></label>
+            <label class="fld"><span>Ask size</span><input id="q-aq" inputmode="numeric" value="1"></label>
           </div>
-          <div class="my-result" id="r-mine"></div>
-        </div>
-        <div class="table-wrap">
-          <table class="rank-table">
-            <thead><tr><th>#</th><th>玩家</th><th class="num">持仓</th><th class="num">成交量</th><th class="num">本轮盈亏</th><th class="num">累计</th></tr></thead>
-            <tbody id="r-table"></tbody>
-          </table>
-        </div>
-        <div class="results-actions">
-          <button id="btn-lobby" class="btn primary">回到大厅，开始下一轮</button>
-          <span id="r-wait" class="muted">等待房主开始下一轮…</span>
+          <button id="btn-quote" class="btn primary full" title="Replaces your orders in this market">Quote both sides</button>
+          <div class="row-btns"><button id="btn-buy" class="btn buy" title="Buy at the bid price">Buy</button><button id="btn-sell" class="btn sell" title="Sell at the ask price">Sell</button></div>
+          <label class="check"><input type="checkbox" id="o-ioc"> Immediate or cancel (Buy / Sell only)</label>
         </div>
       </div>
 
-      <div class="panel chart-panel">
-        <div class="panel-title-row">
-          <h2 class="panel-title">成交走势</h2>
-          <span class="muted tiny" id="chart-stats"></span>
+      <div class="box">
+        <div class="tabs" id="tabs" role="tablist">
+          <button class="tab on" data-tab="tape" role="tab">Trades<span class="n" id="n-tape"></span></button>
+          <button class="tab" data-tab="fills" role="tab">My fills<span class="n" id="n-fills"></span></button>
+          <button class="tab" data-tab="orders" role="tab">Orders<span class="n" id="n-orders"></span></button>
+          <button class="tab" data-tab="players" role="tab">Players<span class="n" id="n-players"></span></button>
         </div>
-        <canvas id="chart" height="180"></canvas>
+        <div class="tabpane" data-pane="tape"><div id="tape" class="tape"></div></div>
+        <div class="tabpane" data-pane="fills" hidden><div id="my-fills" class="tape"></div></div>
+        <div class="tabpane" data-pane="orders" hidden><div id="my-orders" class="tape"></div></div>
+        <div class="tabpane" data-pane="players" hidden><ul id="g-players" class="plist"></ul></div>
       </div>
+    </aside>
+  </div>
 
-      <div class="panel tape-panel">
-        <h2 class="panel-title">成交记录</h2>
-        <div id="tape" class="tape"></div>
-      </div>
-    </section>
-
-    <!-- Ticket & position -->
-    <section class="right-col">
-      <div class="panel ticket" id="ticket">
-        <h2 class="panel-title">双边报价 <span class="note">提交后替换你所有挂单</span></h2>
-        <div class="quote-grid">
-          <label class="q bid"><span>买量</span><input id="q-bq" inputmode="numeric" value="1"></label>
-          <label class="q bid"><span>买价 Bid</span><input id="q-bp" inputmode="decimal"></label>
-          <label class="q ask"><span>卖价 Ask</span><input id="q-ap" inputmode="decimal"></label>
-          <label class="q ask"><span>卖量</span><input id="q-aq" inputmode="numeric" value="1"></label>
-        </div>
-        <div class="row-actions">
-          <button id="btn-quote" class="btn primary">报价</button>
-          <button id="btn-cancel-all" class="btn">全部撤单</button>
-        </div>
-
-        <h2 class="panel-title sub">单边下单</h2>
-        <div class="single">
-          <input id="o-px" inputmode="decimal" placeholder="价格" aria-label="价格">
-          <input id="o-qty" inputmode="numeric" value="1" aria-label="数量">
-          <button id="btn-buy" class="btn buy">买入</button>
-          <button id="btn-sell" class="btn sell">卖出</button>
-        </div>
-        <label class="check"><input type="checkbox" id="o-ioc"> 立即成交，剩余撤销（IOC）</label>
-        <p class="muted tiny">快捷键：在报价框里按 Enter 提交</p>
-      </div>
-
-      <div class="panel position" id="position"></div>
-
-      <div class="panel">
-        <h2 class="panel-title">我的挂单</h2>
-        <div id="my-orders" class="my-orders"></div>
-      </div>
-
-      <div class="panel">
-        <h2 class="panel-title">我的成交</h2>
-        <div id="my-fills" class="my-fills"></div>
-      </div>
-
-      <div class="panel">
-        <h2 class="panel-title">玩家 <span id="g-count" class="count"></span></h2>
-        <ul id="g-players" class="player-list compact"></ul>
-      </div>
-    </section>
+  <!-- big chart: shown beside the ladder when there is a single market -->
+  <div class="chart-big" id="chart-panel" hidden>
+    <div class="box-h flat"><h3>Price · <span id="chart-name"></span></h3><span class="muted-sm num" id="chart-stats"></span></div>
+    <canvas id="chart"></canvas>
   </div>
 </main>
 

@@ -1,69 +1,179 @@
 """Built-in estimation questions. Add your own here.
 
-Each entry: q (question), answer (settlement value), unit, category, hints (revealed one per phase),
-optional note (shown at settlement).
+Each question gets three hints, revealed one per phase after a blind first phase (so 4 phases).
+Hints are deliberately varied: a floor on its own, a ceiling on its own, a related fact you can
+reason from, a point on a timeline, a comparison with something of the same kind. Taken together
+they narrow the range step by step without handing over the answer early.
+
+Every hint carries the numeric range it implies, (lo, hi) with None for an open side, in the same
+unit as the answer. Bots use these ranges to update their beliefs; players only see the text.
+Answers of a million or more are asked in thousands or millions, so a price is a few digits.
 """
 
-QUESTIONS: list[dict] = [
-    # ---- 数学 / 概率 ----
-    {"category": "数学", "q": "一副 52 张扑克牌，5 张牌的组合共有多少种？", "answer": 2598960, "unit": "种",
-     "hints": ["大于 100 万", "在 200 万到 300 万之间"], "note": "C(52,5)"},
-    {"category": "数学", "q": "单词 MISSISSIPPI 的字母有多少种不同的排列？", "answer": 34650, "unit": "种",
-     "hints": ["大于 10,000", "在 30,000 到 40,000 之间"], "note": "11! / (4!·4!·2!)"},
-    {"category": "数学", "q": "23 个人中至少两人同一天生日的概率是多少？（365 天，均匀分布）", "answer": 50.7,
-     "unit": "%", "hints": ["大于 40%", "在 50% 到 55% 之间"], "note": "≈ 50.73%"},
-    {"category": "数学", "q": "掷一枚公平的六面骰子，期望掷多少次才能看到全部六个面？", "answer": 14.7, "unit": "次",
-     "hints": ["大于 10", "在 14 到 16 之间"], "note": "6 × (1 + 1/2 + … + 1/6) = 14.7"},
-    {"category": "数学", "q": "2^100 是一个多少位的十进制数？", "answer": 31, "unit": "位",
-     "hints": ["大于 25", "在 30 到 35 之间"], "note": "100 × log10(2) ≈ 30.1"},
-    {"category": "数学", "q": "100! 的末尾有多少个 0？", "answer": 24, "unit": "个",
-     "hints": ["大于 20", "在 22 到 26 之间"], "note": "⌊100/5⌋ + ⌊100/25⌋"},
-    {"category": "数学", "q": "1000 以内有多少个质数？", "answer": 168, "unit": "个",
-     "hints": ["大于 100", "在 150 到 200 之间"]},
-    {"category": "数学", "q": "8×8 国际象棋棋盘上，各种大小的正方形一共有多少个？", "answer": 204, "unit": "个",
-     "hints": ["大于 128", "在 200 到 210 之间"], "note": "1² + 2² + … + 8²"},
-    {"category": "数学", "q": "一年（365 天）有多少秒？", "answer": 31536000, "unit": "秒",
-     "hints": ["大于 3000 万", "在 3100 万到 3200 万之间"]},
-    {"category": "数学", "q": "从 1 写到 1000，一共要写多少个数字字符？", "answer": 2893, "unit": "个",
-     "hints": ["大于 2500", "在 2800 到 2900 之间"], "note": "9 + 180 + 2700 + 4"},
-    # ---- 科学 ----
-    {"category": "科学", "q": "真空中的光速约为多少 km/s？", "answer": 299792, "unit": "km/s",
-     "hints": ["大于 25 万", "在 29.5 万到 30 万之间"], "note": "299,792.458 km/s"},
-    {"category": "科学", "q": "成年人体内一共有多少块骨头？", "answer": 206, "unit": "块",
-     "hints": ["大于 150", "在 200 到 210 之间"]},
-    {"category": "科学", "q": "元素周期表目前一共有多少种已命名的元素？", "answer": 118, "unit": "种",
-     "hints": ["大于 100", "在 115 到 120 之间"]},
-    {"category": "科学", "q": "纯铁的熔点是多少摄氏度？", "answer": 1538, "unit": "°C",
-     "hints": ["大于 1000", "在 1500 到 1600 之间"]},
-    {"category": "科学", "q": "20°C 的空气中，声速约为多少 m/s？", "answer": 343, "unit": "m/s",
-     "hints": ["大于 300", "在 340 到 350 之间"]},
-    {"category": "科学", "q": "金（Au）的原子序数是多少？", "answer": 79, "unit": "",
-     "hints": ["大于 70", "在 75 到 80 之间"]},
-    {"category": "科学", "q": "地球到太阳的平均距离（1 天文单位）约为多少百万公里？", "answer": 149.6, "unit": "百万公里",
-     "hints": ["大于 100", "在 145 到 155 之间"]},
-    {"category": "科学", "q": "地球到月球的平均距离约为多少公里？", "answer": 384400, "unit": "km",
-     "hints": ["大于 30 万", "在 38 万到 39 万之间"]},
-    {"category": "科学", "q": "地球的赤道直径约为多少公里？", "answer": 12756, "unit": "km",
-     "hints": ["大于 10,000", "在 12,500 到 13,000 之间"]},
-    {"category": "科学", "q": "人类体细胞中有多少条染色体？", "answer": 46, "unit": "条",
-     "hints": ["大于 40", "在 44 到 48 之间"]},
-    # ---- 地理 / 历史 / 常识 ----
-    {"category": "常识", "q": "珠穆朗玛峰的高度是多少米？（2020 年中尼联合测量）", "answer": 8848.86, "unit": "m",
-     "hints": ["大于 8000", "在 8800 到 8900 之间"]},
-    {"category": "常识", "q": "迪拜哈利法塔的高度是多少米？", "answer": 828, "unit": "m",
-     "hints": ["大于 700", "在 800 到 850 之间"]},
-    {"category": "常识", "q": "联合国目前有多少个会员国？", "answer": 193, "unit": "个",
-     "hints": ["大于 150", "在 190 到 200 之间"]},
-    {"category": "常识", "q": "埃菲尔铁塔是哪一年建成的？", "answer": 1889, "unit": "年",
-     "hints": ["19 世纪", "在 1880 到 1890 年之间"]},
-    {"category": "常识", "q": "一台标准钢琴有多少个琴键？", "answer": 88, "unit": "个",
-     "hints": ["大于 80", "在 85 到 90 之间"]},
-    {"category": "常识", "q": "第一代 iPhone 是哪一年发布的？", "answer": 2007, "unit": "年",
-     "hints": ["2000 年之后", "在 2005 到 2009 年之间"]},
-    {"category": "常识", "q": "长城（含所有分支，2012 年国家文物局公布）总长约多少公里？", "answer": 21196, "unit": "km",
-     "hints": ["大于 10,000", "在 20,000 到 22,000 之间"]},
-    {"category": "常识", "q": "截至 2022 年（含），FIFA 男足世界杯一共举办了多少届？", "answer": 22, "unit": "届",
-     "hints": ["大于 18", "在 21 到 23 之间"]},
+# (category, question, answer, unit, [(hint text, lo, hi) x 3], note shown at settlement)
+_BANK = [
+    # ---- math / probability ----
+    ("Math", "How many different 5-card hands can be dealt from a 52-card deck?", 2598.96, "thousand hands", [
+        ("More than a million hands.", 1000, None),
+        ("Fewer than the number of people living in Chicago (about 2.7 million).", None, 2700),
+        ("A royal flush is 4 of these hands and comes up roughly once in every 500,000 to 750,000 deals.", 2000, 3000),
+    ], "C(52,5) = 2,598,960 hands"),
+    ("Math", "How many distinct arrangements are there of the letters in MISSISSIPPI?", 34650, "arrangements", [
+        ("Fewer than a million.", None, 1e6),
+        ("More than 25,000.", 25000, None),
+        ("Swapping the two P's never changes the word, so the answer is even, and it is below 45,000.", None, 45000),
+    ], "11! / (4!·4!·2!)"),
+    ("Math", "In a group of 23 people, what is the chance that at least two share a birthday? (365 days, uniform)", 50.7, "%", [
+        ("With 10 people the chance is about 12%.", 12, None),
+        ("With 40 people it is about 89%.", None, 89),
+        ("With 20 people it is about 41%; with 30 people about 71%.", 41, 71),
+    ], "≈ 50.73%"),
+    ("Math", "How many rolls of a fair die does it take, on average, to see all six faces?", 14.7, "rolls", [
+        ("For a coin (two faces) the average is 3 tosses.", 6, 60),
+        ("Once you have five faces, waiting for the sixth alone takes 6 rolls on average.", 9, None),
+        ("More than 12 rolls, fewer than 20.", 12, 20),
+    ], "6 × (1 + 1/2 + … + 1/6) = 14.7"),
+    ("Math", "How many digits does 2^100 have?", 31, "digits", [
+        ("More than 20 digits.", 20, None),
+        ("Fewer than 50 digits.", None, 50),
+        ("2^10 = 1,024: a little over a thousand.", 28, 35),
+    ], "100 × log10(2) ≈ 30.1"),
+    ("Math", "How many trailing zeros does 100! have?", 24, "zeros", [
+        ("Every trailing zero needs a factor of 10, that is one 2 and one 5.", None, None),
+        ("Fewer than 30.", None, 30),
+        ("More than 100 ÷ 5 = 20.", 20, None),
+    ], "⌊100/5⌋ + ⌊100/25⌋"),
+    ("Math", "How many prime numbers are there below 1000?", 168, "primes", [
+        ("There are 25 primes below 100.", 60, 250),
+        ("Fewer than 200.", None, 200),
+        ("More than one in seven of the numbers (about 143).", 143, None),
+    ], ""),
+    ("Math", "How many squares of all sizes are there on an 8×8 chessboard?", 204, "squares", [
+        ("64 of them are 1×1.", 64, None),
+        ("There are 49 squares of size 2×2.", 113, None),
+        ("Fewer than 240.", None, 240),
+    ], "1² + 2² + … + 8²"),
+    ("Math", "How many seconds are there in a 365-day year?", 31.536, "million seconds", [
+        ("More than 10 million.", 10, None),
+        ("Fewer than 50 million.", None, 50),
+        ("An hour has 3,600 seconds.", 25, 40),
+    ], "365 × 86,400 = 31,536,000 seconds"),
+    ("Math", "How many digits do you write when writing out every number from 1 to 1000?", 2893, "digits", [
+        ("1 to 9 take 9 digits; 10 to 99 take 180.", 189, None),
+        ("Fewer than 4,000.", None, 4000),
+        ("More than 2,500.", 2500, None),
+    ], "9 + 180 + 2700 + 4"),
+    # ---- science ----
+    ("Science", "What is the speed of light in a vacuum, in km/s?", 299792, "km/s", [
+        ("Sunlight takes about 8 minutes to reach Earth.", 1e5, 1e6),
+        ("More than 200,000 km/s.", 2e5, None),
+        ("In one second, light could go around the equator (40,075 km) about seven times.", 2.6e5, 3.4e5),
+    ], "299,792.458 km/s"),
+    ("Science", "How many bones are in the adult human body?", 206, "bones", [
+        ("A newborn has around 270 to 300; many fuse as we grow.", None, 300),
+        ("Each hand has 27 bones.", 100, None),
+        ("More than 200.", 200, None),
+    ], ""),
+    ("Science", "How many named elements are in the periodic table?", 118, "elements", [
+        ("Uranium, the heaviest element common in nature, is number 92.", 92, None),
+        ("The newest names were added in 2016, completing the seventh row.", 92, 200),
+        ("Fewer than 130.", None, 130),
+    ], ""),
+    ("Science", "What is the melting point of pure iron, in °C?", 1538, "°C", [
+        ("Higher than aluminium's (660 °C).", 660, None),
+        ("Lower than tungsten's (3,422 °C).", None, 3422),
+        ("Higher than copper's (1,085 °C) and lower than platinum's (1,768 °C).", 1085, 1768),
+    ], ""),
+    ("Science", "What is the speed of sound in air at 20°C, in m/s?", 343, "m/s", [
+        ("A jet airliner cruises at about 250 m/s, below the speed of sound.", 250, None),
+        ("Slower than 500 m/s.", None, 500),
+        ("Count about 3 seconds per kilometre between a lightning flash and its thunder.", 300, 380),
+    ], ""),
+    ("Science", "What is the atomic number of gold (Au)?", 79, "", [
+        ("Gold is heavier than iron (26) and silver (47).", 47, None),
+        ("Lead is 82, and gold is a little lighter than lead.", None, 82),
+        ("More than 70.", 70, None),
+    ], ""),
+    ("Science", "What is the average distance from Earth to the Sun (1 AU), in millions of km?", 149.6, "million km", [
+        ("More than 100 million km.", 100, None),
+        ("Sunlight takes about 8 minutes to get here.", 100, 200),
+        ("The Sun is roughly 300 to 500 times further away than the Moon (384,000 km).", 115, 192),
+    ], ""),
+    ("Science", "What is the average distance from Earth to the Moon, in km?", 384400, "km", [
+        ("More than 100,000 km.", 1e5, None),
+        ("Light gets there in between one and two seconds.", 3e5, 6e5),
+        ("Between 25 and 35 Earths (12,700 km across) would fit in the gap.", 3.18e5, 4.45e5),
+    ], ""),
+    ("Science", "What is Earth's equatorial diameter, in km?", 12756, "km", [
+        ("Bigger than the Moon (3,474 km across).", 3474, None),
+        ("Smaller than 20,000 km.", None, 2e4),
+        ("The circumference is between 35,000 and 45,000 km.", 11100, 14300),
+    ], ""),
+    ("Science", "How many chromosomes are in a human body cell?", 46, "chromosomes", [
+        ("Chimpanzees have 48.", 30, 70),
+        ("They come in pairs, so the number is even.", None, None),
+        ("Between 40 and 50.", 40, 50),
+    ], ""),
+    # ---- general knowledge ----
+    ("General", "How tall is Mount Everest, in metres? (2020 survey)", 8848.86, "m", [
+        ("Higher than Mont Blanc (4,806 m) and Kilimanjaro (5,895 m).", 5895, None),
+        ("Airliners cruise at about 10,000 to 12,000 m, comfortably above it.", None, 10000),
+        ("K2, the second-highest mountain, is 8,611 m.", 8611, None),
+    ], ""),
+    ("General", "How tall is the Burj Khalifa in Dubai, in metres?", 828, "m", [
+        ("Taller than the Eiffel Tower (330 m).", 330, None),
+        ("Not quite a kilometre.", None, 1000),
+        ("More than twice the roof height of the Empire State Building (381 m).", 762, None),
+    ], ""),
+    ("General", "How many member states does the United Nations have?", 193, "members", [
+        ("It was founded in 1945 with 51 members.", 51, None),
+        ("FIFA has 211 member associations, more than the UN has members.", None, 211),
+        ("More than 180.", 180, None),
+    ], ""),
+    ("General", "In what year was the Eiffel Tower completed?", 1889, "", [
+        ("Before the First World War (1914).", None, 1914),
+        ("After Gustave Eiffel built the iron frame inside the Statue of Liberty (dedicated 1886).", 1886, None),
+        ("It was the entrance arch of a World's Fair that marked a famous centenary.", 1880, 1900),
+    ], ""),
+    ("General", "How many keys does a standard piano have?", 88, "keys", [
+        ("Each octave has 7 white keys and 5 black ones.", 60, 120),
+        ("More than 80.", 80, None),
+        ("The keyboard spans a little over 7 octaves.", 84, 96),
+    ], ""),
+    ("General", "In what year was the first iPhone released?", 2007, "", [
+        ("After the first iPod (2001).", 2001, None),
+        ("Before the first iPad (2010).", None, 2010),
+        ("The same year Amazon released its first Kindle.", 2005, 2009),
+    ], ""),
+    ("General", "How long is the Great Wall of China including all its branches, in km? (2012 official survey)", 21196, "km", [
+        ("Longer than the flight from Beijing to London (about 8,100 km).", 8100, None),
+        ("Shorter than Earth's circumference (40,075 km).", None, 40075),
+        ("Roughly half the length of the equator.", 15000, 25000),
+    ], ""),
+    ("General", "How many men's FIFA World Cups were held up to and including 2022?", 22, "tournaments", [
+        ("The first was held in 1930.", 10, 24),
+        ("It is held every four years.", 15, 24),
+        ("Two tournaments were cancelled because of the Second World War.", 20, 24),
+    ], ""),
 ]
+
+HINTS_PER_QUESTION = 3
+
+
+def implied_range(bounds) -> tuple[float | None, float | None]:
+    """The interval left once every hint so far is taken into account."""
+    lo = max((b[0] for b in bounds if b[0] is not None), default=None)
+    hi = min((b[1] for b in bounds if b[1] is not None), default=None)
+    return lo, hi
+
+
+QUESTIONS: list[dict] = []
+for _cat, _q, _a, _u, _hints, _note in _BANK:
+    assert _a < 1e6, (_q, "ask it in thousands / millions")
+    assert len(_hints) == HINTS_PER_QUESTION, _q
+    for _text, _lo, _hi in _hints:
+        assert (_lo is None or _lo < _a) and (_hi is None or _a < _hi), (_q, _text)
+    QUESTIONS.append({"category": _cat, "q": _q, "answer": _a, "unit": _u, "note": _note,
+                      "hints": [h[0] for h in _hints], "bounds": [(h[1], h[2]) for h in _hints]})
 
 CATEGORIES = sorted({q["category"] for q in QUESTIONS})

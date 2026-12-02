@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
+import os
 import secrets
 import time
 from collections import deque
 from pathlib import Path
 
 from starlette.applications import Starlette
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -128,7 +130,7 @@ def new_code() -> str:
 def bind(conn: Conn, room: Room, player: Player) -> None:
     old = conns.setdefault(room.code, {}).get(player.id)
     if old is not None and old is not conn:
-        old.send({"t": "error", "msg": "你在另一个窗口打开了这个房间", "fatal": True})
+        old.send({"t": "error", "msg": "You opened this room in another window", "fatal": True})
         old.closed = True
         old.wake.set()
     conns[room.code][player.id] = conn
@@ -148,7 +150,7 @@ def handle(conn: Conn, msg: dict) -> None:
         return
     if t == "create":
         if len(rooms) >= MAX_ROOMS:
-            raise GameError("服务器房间数已满，请稍后再试")
+            raise GameError("The server is full. Please try again later")
         room = Room(new_code(), Settings.from_dict(msg.get("settings") or {}))
         rooms[room.code] = room
         bind(conn, room, room.add_player(msg.get("name", "")))
@@ -156,22 +158,25 @@ def handle(conn: Conn, msg: dict) -> None:
     if t == "join":
         room = rooms.get(str(msg.get("code", "")).strip().upper())
         if room is None:
-            raise GameError("房间不存在或已关闭")
+            raise GameError("That room does not exist or has closed")
         player = room.player_by_token(msg["token"]) if msg.get("token") else None
         bind(conn, room, player or room.add_player(msg.get("name", "")))
         return
 
     room, p = conn.room, conn.player
     if room is None or p is None or room.players.get(p.id) is not p:
-        raise GameError("请先加入房间")
+        raise GameError("Join a room first")
     if t == "order":
-        room.place_order(p, msg.get("side"), msg.get("price"), msg.get("qty"), bool(msg.get("ioc")))
+        room.place_order(p, msg.get("side"), msg.get("price"), msg.get("qty"), bool(msg.get("ioc")),
+                         m=str(msg.get("m") or "main"))
     elif t == "quote":
-        room.quote(p, msg.get("bid"), msg.get("ask"))
+        room.quote(p, msg.get("bid"), msg.get("ask"), m=str(msg.get("m") or "main"))
     elif t == "cancel":
         room.cancel(p, msg.get("id"))
+    elif t == "cancel_at":
+        room.cancel_at(p, msg.get("side"), msg.get("lo"), msg.get("hi"), m=str(msg.get("m") or "main"))
     elif t == "cancel_all":
-        room.cancel_all(p)
+        room.cancel_all(p, str(msg.get("m")) if msg.get("m") else None)
     elif t == "settings":
         room.update_settings(p, msg.get("settings") or {})
     elif t == "start":
@@ -180,10 +185,12 @@ def handle(conn: Conn, msg: dict) -> None:
         room.advance(p)
     elif t == "lobby":
         room.back_to_lobby(p)
+    elif t == "add_bot":
+        room.add_bot(p)
     elif t == "kick":
         room.remove_player(p, str(msg.get("player_id", "")))
     else:
-        raise GameError("未知指令")
+        raise GameError("Unknown command")
 
 
 async def ws_endpoint(ws: WebSocket) -> None:
@@ -194,22 +201,25 @@ async def ws_endpoint(ws: WebSocket) -> None:
         while not conn.closed:
             text = await ws.receive_text()
             if len(text) > MAX_MSG_BYTES:
-                conn.send({"t": "error", "msg": "消息过大"})
+                conn.send({"t": "error", "msg": "Message too large"})
                 continue
             if not conn.allow():
-                conn.send({"t": "error", "msg": "操作太频繁，请稍慢一点"})
+                conn.send({"t": "error", "msg": "Too many actions. Slow down a little"})
                 continue
             try:
                 msg = json.loads(text)
                 if not isinstance(msg, dict):
                     raise ValueError
             except ValueError:
-                conn.send({"t": "error", "msg": "消息格式错误"})
+                conn.send({"t": "error", "msg": "Malformed message"})
                 continue
             try:
                 handle(conn, msg)
             except GameError as e:
                 conn.send({"t": "error", "msg": str(e), "ref": msg.get("t")})
+            except Exception as e:  # a malformed message must not end the connection
+                print(f"[ws] bad message {text[:200]!r}: {e!r}")
+                conn.send({"t": "error", "msg": "Malformed message", "ref": msg.get("t")})
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
@@ -234,6 +244,7 @@ async def game_loop() -> None:
         for code, room in list(rooms.items()):
             try:
                 room.tick_clock(now)
+                room.tick_bots(now)
                 if do_housekeeping:
                     room.housekeeping(now)
                     if room.connected_count == 0:
@@ -265,8 +276,21 @@ async def game_loop() -> None:
                 print(f"[room {code}] error: {e!r}")
 
 
+def _versioned_index() -> str:
+    """index.html with ?v=<content hash> on our CSS/JS, so browsers never mix an old script with new HTML."""
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    for name in ("app.js", "style.css"):
+        digest = hashlib.sha1((STATIC / name).read_bytes()).hexdigest()[:10]
+        html = html.replace(f"/static/{name}", f"/static/{name}?v={digest}")
+    return html
+
+
+INDEX_HTML = _versioned_index()
+
+
 async def index(request):
-    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+    html = _versioned_index() if os.environ.get("DEV") else INDEX_HTML
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 async def health(request):

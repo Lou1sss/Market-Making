@@ -1,25 +1,39 @@
 """Game room: players, settings, phases, trading rules and settlement.
 
+Every round has several contracts (sub-markets) settling on the same draw of the underlying,
+each with its own order book. P&L is normalised into points with per-contract multipliers
+(see contracts.py), so every market carries about the same risk per lot.
+
 Everything here is synchronous and runs on the asyncio event loop thread, so a room
 processes one action at a time and needs no locks. Networking lives in app.py; the
 room only queues outgoing events in `self.events`.
 """
 from __future__ import annotations
 
+import itertools
 import math
 import random
 import secrets
 import time
 from dataclasses import asdict, dataclass, field
 
+from . import contracts as ct
+from .botbrain import (HERD_RANGE, PACE_RANGE, SPEEDS, event_delay, flow_pressure, make_brain,
+                       reaction_delay, restlessness)
 from .engine import BUY, SELL, OrderBook, SubmitResult
+from .events import RATES, EventMarket
 from .markets import FermiMarket, RandomSumMarket
-from .questions import CATEGORIES
+from .questions import CATEGORIES, HINTS_PER_QUESTION
 
 TICKS = [0.01, 0.05, 0.1, 0.25, 0.5, 1, 5, 10, 50, 100, 1000]
-MAX_OPEN_ORDERS = 20
+MAX_OPEN_ORDERS = 40  # across all markets
 MAX_PRICE = 1e12
 HARD_MAX_PLAYERS = 200
+MAX_BOTS = 10
+BOT_NAMES = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India", "Juliet"]
+BOOK_DEPTH = 300  # price levels per side sent to clients (the ladder shows every one)
+ITEM_RANGE = (3, 8)  # cards / dice: one revealed per phase, so phases = count
+EVENT_PHASES = 8  # default phases for the news-driven stock
 
 
 class GameError(Exception):
@@ -29,49 +43,72 @@ class GameError(Exception):
 def _clamp_int(v, lo, hi, default):
     try:
         v = int(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(lo, min(hi, v))
 
 
+def _update_avg(p: "Player", cid: str, signed_qty: int, price: int) -> None:
+    """Average entry price of the open position. Adding to it re-weights the average; reducing it
+    keeps the average; crossing through zero starts again at the fill price. Call before pos changes."""
+    q = p.pos.get(cid, 0)
+    new = q + signed_qty
+    if new == 0:
+        p.avg.pop(cid, None)
+    elif q == 0 or (q > 0) != (new > 0):
+        p.avg[cid] = float(price)
+    elif abs(new) > abs(q):
+        p.avg[cid] = (p.avg.get(cid, price) * abs(q) + price * abs(signed_qty)) / abs(new)
+
+
 @dataclass
 class Settings:
-    market: str = "cards"  # cards | dice | fermi
-    count: int = 8  # number of cards / dice
+    market: str = "cards"  # cards | dice | fermi | events
+    count: int = 5  # number of cards / dice (= number of phases)
     sides: int = 6
-    private_hints: bool = True
-    reveal_per_phase: int = 2
+    private_hints: bool = False
+    contracts: list = field(default_factory=list)  # extra sub-markets (none by default)
     fermi_mode: str = "bank"  # bank | custom
     fermi_category: str = "all"
     custom_question: str = ""
     custom_answer: str = ""
     custom_unit: str = ""
     custom_hints: str = ""
-    phases: int = 4
-    phase_seconds: int = 60
-    tick: float = 1
-    max_position: int = 50
+    phases: int = 5
+    phase_seconds: int = 45
+    closing_seconds: int = 20  # after the last phase: no new information, time to digest it
+    tick: float = 1  # estimation question's main market only; other ticks are derived
+    max_position: int = 20  # per market
     max_order_qty: int = 10
-    cancel_on_reveal: bool = True
+    cancel_on_reveal: bool = False
     show_counterparties: bool = False
+    bot_speed: str = "normal"  # slow | normal | fast
+    event_rate: str = "mid"  # events market: low | mid | high
     max_players: int = 50
+
+    def hint_lines(self) -> list[str]:
+        return [h.strip() for h in self.custom_hints.splitlines() if h.strip()][:9]
 
     @classmethod
     def from_dict(cls, d: dict, base: "Settings | None" = None) -> "Settings":
         s = Settings(**asdict(base)) if base else Settings()
         if not isinstance(d, dict):
             return s
-        if d.get("market") in ("cards", "dice", "fermi"):
+        old_market = s.market
+        if d.get("market") in ("cards", "dice", "fermi", "events"):
             s.market = d["market"]
-        s.count = _clamp_int(d.get("count", s.count), 2, 30, s.count)
-        if s.market == "cards":
-            s.count = min(s.count, 20)
-        s.sides = _clamp_int(d.get("sides", s.sides), 2, 100, s.sides)
+        s.count = _clamp_int(d.get("count", s.count), *ITEM_RANGE, s.count)
+        s.sides = _clamp_int(d.get("sides", s.sides), 2, 20, s.sides)
         s.phases = _clamp_int(d.get("phases", s.phases), 1, 10, s.phases)
+        if s.market in ("cards", "dice"):
+            s.count = max(ITEM_RANGE[0], min(ITEM_RANGE[1], s.count))
+            s.phases = s.count
+        if s.market == "events" and old_market != "events" and "phases" not in d:
+            s.phases = EVENT_PHASES  # the news market reads best over a longer round
         s.phase_seconds = _clamp_int(d.get("phase_seconds", s.phase_seconds), 10, 900, s.phase_seconds)
-        s.reveal_per_phase = _clamp_int(d.get("reveal_per_phase", s.reveal_per_phase), 0, 10, s.reveal_per_phase)
-        s.max_position = _clamp_int(d.get("max_position", s.max_position), 1, 100000, s.max_position)
-        s.max_order_qty = _clamp_int(d.get("max_order_qty", s.max_order_qty), 1, 10000, s.max_order_qty)
+        s.closing_seconds = _clamp_int(d.get("closing_seconds", s.closing_seconds), 0, 300, s.closing_seconds)
+        s.max_position = _clamp_int(d.get("max_position", s.max_position), 1, 10000, s.max_position)
+        s.max_order_qty = _clamp_int(d.get("max_order_qty", s.max_order_qty), 1, 1000, s.max_order_qty)
         s.max_players = _clamp_int(d.get("max_players", s.max_players), 2, HARD_MAX_PLAYERS, s.max_players)
         for b in ("private_hints", "cancel_on_reveal", "show_counterparties"):
             if b in d:
@@ -82,6 +119,10 @@ class Settings:
                 s.tick = int(t) if t >= 1 else t
         except (TypeError, ValueError):
             pass
+        if isinstance(d.get("event_rate"), str) and d["event_rate"] in RATES:
+            s.event_rate = d["event_rate"]
+        if isinstance(d.get("bot_speed"), str) and d["bot_speed"] in SPEEDS:
+            s.bot_speed = d["bot_speed"]
         if d.get("fermi_mode") in ("bank", "custom"):
             s.fermi_mode = d["fermi_mode"]
         if d.get("fermi_category") in ["all", *CATEGORIES]:
@@ -89,6 +130,14 @@ class Settings:
         for k, limit in (("custom_question", 300), ("custom_answer", 30), ("custom_unit", 20), ("custom_hints", 1000)):
             if k in d:
                 setattr(s, k, str(d[k] or "")[:limit])
+        if s.market == "fermi":  # a blind first phase, then one phase per hint
+            s.phases = min(10, 1 + (len(s.hint_lines()) if s.fermi_mode == "custom" else HINTS_PER_QUESTION))
+            s.phases = max(2, s.phases)  # sub-markets list at phase 2
+        if "contracts" in d:
+            s.contracts = ct.valid_extra(s.market, s.count, d["contracts"])
+        elif s.market != old_market:
+            s.contracts = list(ct.DEFAULT_EXTRA[s.market])
+        s.contracts = ct.valid_extra(s.market, s.count, s.contracts)
         return s
 
 
@@ -101,14 +150,20 @@ class Player:
     connected: bool = False
     last_seen: float = field(default_factory=time.time)
     role: str = "player"  # player | moderator
-    position: int = 0
-    cash_ticks: int = 0  # sum of (-price*qty for buys, +price*qty for sells), in ticks
+    bot: bool = False
+    pos: dict = field(default_factory=dict)  # contract id -> lots
+    cash: dict = field(default_factory=dict)  # contract id -> cash in that contract's ticks
+    avg: dict = field(default_factory=dict)  # contract id -> average entry price of the open position (ticks)
     volume: int = 0
     trade_count: int = 0
     fills: list = field(default_factory=list)
-    total_pnl: float = 0.0
+    total_pnl: float = 0.0  # points, across rounds
     rounds: int = 0
     wins: int = 0
+
+    @property
+    def position(self) -> int:  # main market
+        return self.pos.get("main", 0)
 
 
 class Room:
@@ -122,23 +177,54 @@ class Room:
         self.round = 0
         self.phase = 0
         self.phase_ends_at = 0.0
-        self.market: RandomSumMarket | FermiMarket | None = None
-        self.book = OrderBook()
-        self.tick = self.settings.tick
+        self.market: RandomSumMarket | FermiMarket | EventMarket | None = None
+        self.closing = False  # the closing period after the last phase
+        self.contracts: list[ct.Contract] = []
+        self._oids = itertools.count(1)
+        self.books: dict[str, OrderBook] = {}
+        self.last_px: dict[str, float] = {}
+        self.vol: dict[str, int] = {}
+        self.values: dict[str, float] = {}  # settlement value per contract
         self.trades: list[dict] = []
         self.results: list[dict] = []
         self.used_questions: set[int] = set()
+        self.brains: dict = {}  # bot player id -> belief model for the current round
+        self.bot_next: dict[str, float] = {}  # bot id -> when it next thinks
+        self.bot_plans: dict[str, list] = {}  # bot id -> remaining steps of its current plan
+        self.bot_step_at: dict[str, float] = {}  # bot id -> when it takes the next step
+        self.bot_pace: dict[str, float] = {}  # bot id -> personal speed factor
+        self.bot_herd: dict[str, float] = {}  # bot id -> personal trend-following appetite
+        self.bot_last_think: dict[str, float] = {}
+        self.last_trade_at = 0.0
+        self.bot_review: list[dict] = []
         self.events: list[tuple[str | None, dict]] = []  # (player_id or None for everyone, message)
         self.dirty = True
         self.created = time.time()
         self.last_activity = time.time()
         self._next_index = 0
 
+    # ------------------------------------------------------------------ contracts
+    def contract(self, cid) -> ct.Contract:
+        for c in self.contracts:
+            if c.id == cid:
+                return c
+        raise GameError("No such market")
+
+    def _listed(self, cid) -> ct.Contract:
+        c = self.contract(cid or "main")
+        if not c.listed:
+            raise GameError(f"{c.name} is not listed yet (it opens in phase 2)")
+        return c
+
+    @property
+    def book(self) -> OrderBook:  # main market
+        return self.books["main"]
+
     # ------------------------------------------------------------------ players
     def add_player(self, name: str) -> Player:
-        name = " ".join(str(name or "").split())[:20] or "玩家"
+        name = " ".join(str(name or "").split())[:20] or "Player"
         if len(self.players) >= self.settings.max_players:
-            raise GameError(f"房间已满（上限 {self.settings.max_players} 人）")
+            raise GameError(f"The room is full ({self.settings.max_players} players max)")
         taken = {p.name for p in self.players.values()}
         base, n = name, 2
         while name in taken:
@@ -151,9 +237,27 @@ class Room:
         self.dirty = True
         return p
 
+    def add_bot(self, actor: Player) -> None:
+        self._require_host(actor)
+        if self.status == "running":
+            raise GameError("Bots cannot be added during a round")
+        if self._custom_question():
+            raise GameError("Bots cannot play a custom question")
+        bots = [p for p in self.players.values() if p.bot]
+        if len(bots) >= MAX_BOTS:
+            raise GameError(f"At most {MAX_BOTS} bots per room")
+        used = {p.name for p in bots}
+        name = next((f"Bot·{n}" for n in BOT_NAMES if f"Bot·{n}" not in used), f"Bot·{len(bots) + 1}")
+        p = self.add_player(name)
+        p.bot = True
+        p.connected = True
+        self.bot_pace[p.id] = self.rng.uniform(*PACE_RANGE)
+        self.bot_herd[p.id] = self.rng.uniform(*HERD_RANGE)
+        p.token = ""  # nobody can log in as a bot
+
     def player_by_token(self, token: str) -> Player | None:
         for p in self.players.values():
-            if secrets.compare_digest(p.token, str(token or "")):
+            if p.token and secrets.compare_digest(p.token, str(token or "")):
                 return p
         return None
 
@@ -165,7 +269,7 @@ class Room:
     def remove_player(self, actor: Player, target_id: str) -> None:
         self._require_host(actor)
         if self.status == "running":
-            raise GameError("游戏进行中不能移除玩家")
+            raise GameError("Players cannot be removed during a round")
         target = self.players.get(target_id)
         if target is None or target.id == actor.id:
             return
@@ -177,12 +281,12 @@ class Room:
         """Transfer host away from a long-gone host; drop long-gone players from the lobby."""
         host = self.players.get(self.host_id or "")
         if host is None or (not host.connected and now - host.last_seen > 20):
-            candidates = [p for p in self.players.values() if p.connected]
+            candidates = [p for p in self.players.values() if p.connected and not p.bot]
             if candidates:
                 new = min(candidates, key=lambda p: p.index)
                 if new.id != self.host_id:
                     self.host_id = new.id
-                    self._broadcast_info(f"{new.name} 成为新的房主")
+                    self._broadcast_info(f"{new.name} is now the host")
                     self.dirty = True
         if self.status == "lobby":
             gone = [p.id for p in self.players.values() if not p.connected and now - p.last_seen > 120]
@@ -192,52 +296,67 @@ class Room:
 
     @property
     def connected_count(self) -> int:
-        return sum(1 for p in self.players.values() if p.connected)
+        return sum(1 for p in self.players.values() if p.connected and not p.bot)
 
     # ------------------------------------------------------------------ lifecycle
     def update_settings(self, actor: Player, data: dict) -> None:
         self._require_host(actor)
         if self.status == "running":
-            raise GameError("游戏进行中不能修改设置")
+            raise GameError("Settings cannot change during a round")
         self.settings = Settings.from_dict(data, self.settings)
         self.dirty = True
 
     def start(self, actor: Player) -> None:
         self._require_host(actor)
         if self.status == "running":
-            raise GameError("游戏已经开始")
+            raise GameError("The round has already started")
         s = self.settings
         if s.market == "fermi":
             if s.fermi_mode == "custom":
                 if not s.custom_question.strip():
-                    raise GameError("请填写自定义题目")
+                    raise GameError("Write the custom question first")
                 try:
                     answer = float(s.custom_answer)
                     if not math.isfinite(answer):
                         raise ValueError
                 except ValueError:
-                    raise GameError("自定义答案必须是数字")
-                hints = [h.strip() for h in s.custom_hints.splitlines() if h.strip()]
-                self.market = FermiMarket(s.custom_question.strip(), answer, s.custom_unit.strip(), hints, "自定义")
+                    raise GameError("The custom answer must be a number")
+                hints = s.hint_lines()
+                self.market = FermiMarket(s.custom_question.strip(), answer, s.custom_unit.strip(), hints, "Custom")
             else:
                 self.market, idx = FermiMarket.from_bank(self.rng, s.fermi_category, self.used_questions)
                 self.used_questions.add(idx)
+        elif s.market == "events":
+            self.market = EventMarket(self.rng, s.phases, s.event_rate, s.phase_seconds)
         else:
-            self.market = RandomSumMarket(s.market, s.count, s.sides, s.reveal_per_phase, s.private_hints, self.rng)
+            self.market = RandomSumMarket(s.market, s.count, s.sides, 1, s.private_hints, self.rng)
 
-        self.tick = s.tick
-        self.book = OrderBook()
+        self.contracts = ct.build(self.market, s, self.rng)
+        self._oids = itertools.count(1)
+        self.books = {c.id: OrderBook(self._oids) for c in self.contracts}
+        self.last_px, self.vol, self.values = {}, {}, {}
         self.trades = []
         self.results = []
         for p in self.players.values():
-            p.position = p.cash_ticks = p.volume = p.trade_count = 0
+            p.pos, p.cash, p.avg = {}, {}, {}
+            p.volume = p.trade_count = 0
             p.fills = []
             p.role = "player"
-        if s.market == "fermi" and s.fermi_mode == "custom":
+        if self._custom_question():
             actor.role = "moderator"  # the host knows the answer
+            for p in self.players.values():
+                if p.bot:
+                    p.role = "observer"  # bots sit out custom questions
+        now = time.time()
+        self.brains = {p.id: make_brain(self.market, p.index, self.rng, player_id=p.id)
+                       for p in self.players.values() if p.bot and p.role == "player"}
+        self._pause_bots(now)
+        self.last_trade_at = now
+        self.bot_review = []
         self.round += 1
         self.status = "running"
         self.phase = 1
+        self.closing = False
         self.phase_ends_at = time.time() + s.phase_seconds
         self.events.append((None, {"t": "event", "kind": "start", "round": self.round}))
         self.dirty = True
@@ -245,124 +364,218 @@ class Room:
     def advance(self, actor: Player) -> None:
         self._require_host(actor)
         if self.status != "running":
-            raise GameError("游戏未在进行中")
+            raise GameError("No round is running")
         self._next_phase()
 
     def tick_clock(self, now: float) -> None:
-        if self.status == "running" and now >= self.phase_ends_at:
+        if self.status != "running":
+            return
+        if self.market is not None and self.market.kind == "events" and not self.closing:
+            seconds_in = self.settings.phase_seconds - max(0.0, self.phase_ends_at - now)
+            for item in self.market.due(self.phase, seconds_in):
+                self.events.append((None, {"t": "event", "kind": "news", "item": item.view()}))
+                for pid in self.brains:
+                    self._wake_bot(pid, now)
+                self.dirty = True
+        if now >= self.phase_ends_at:
             self._next_phase()
+
+    def _reference_price(self, cid: str) -> float | None:
+        c, book = self.contract(cid), self.books[cid]
+        bb, ba = book.best(BUY), book.best(SELL)
+        if bb is not None and ba is not None:
+            lo, hi = self.px(c, bb), self.px(c, ba)
+            if self.market.kind == "fermi" and lo > 0:
+                return math.sqrt(lo * hi)  # estimates span orders of magnitude: the geometric mid is the centre
+            return (lo + hi) / 2
+        if cid in self.last_px:
+            return self.last_px[cid]
+        for t in (bb, ba):
+            if t is not None and t > 0:
+                return self.px(c, t)
+        return None
 
     def _next_phase(self) -> None:
         assert self.market is not None
-        if self.phase >= self.settings.phases:
+        if self.closing or (self.phase >= self.settings.phases and self.settings.closing_seconds <= 0):
+            if not self.closing:
+                self.market.reveal_next()  # the last phase's news effects, for the record
             self._settle()
+            return
+        if self.phase >= self.settings.phases:
+            # Last phase over: whatever it still had to say comes out now, then a closing period
+            # with no new information before settlement.
+            self.closing = True
+            self.phase_ends_at = time.time() + self.settings.closing_seconds
+            reveal = self.market.reveal_next()
+            if reveal and self.settings.cancel_on_reveal:
+                for book in self.books.values():
+                    for p in self.players.values():
+                        book.cancel_player(p.id)
+            for brain in self.brains.values():
+                brain.on_phase(self.market)
+            self._pause_bots(time.time())
+            self.events.append((None, {"t": "event", "kind": "closing", "reveal": reveal,
+                                       "seconds": self.settings.closing_seconds}))
+            self.dirty = True
             return
         self.phase += 1
         self.phase_ends_at = time.time() + self.settings.phase_seconds
+        if self.market.kind == "fermi" and self.phase == 2:
+            self._list_fermi_options()
         reveal = self.market.reveal_next()
         if reveal and self.settings.cancel_on_reveal:
-            for p in self.players.values():
-                self.book.cancel_player(p.id)
+            for book in self.books.values():
+                for p in self.players.values():
+                    book.cancel_player(p.id)
+        for brain in self.brains.values():
+            brain.on_phase(self.market)
+        self._pause_bots(time.time())
         self.events.append((None, {"t": "event", "kind": "phase", "phase": self.phase, "reveal": reveal,
                                    "cancelled": bool(reveal and self.settings.cancel_on_reveal)}))
         self.dirty = True
 
+    def _list_fermi_options(self) -> None:
+        x = self._reference_price("main")
+        if not x or x <= 0:
+            if len(self.contracts) > 1:
+                self._broadcast_info("The main market had no quotes, so the sub-markets will not list this round")
+            return
+        x = float(f"{x:.3g}")  # a readable strike: 3 significant digits
+        ct.list_fermi_options(self.contracts, x, self.rng)
+        for c in self.contracts:
+            self.books.setdefault(c.id, OrderBook(self._oids))
+        names = ", ".join(c.name for c in self.contracts[1:])
+        self._broadcast_info(f"Reference price set at {ct.fmt_num(round(x, 4))}: the main multiplier is fixed" + (f"; {names} now trading" if names else ""))
+
+    def _outcome(self):
+        m = self.market
+        if m.kind == "random":
+            return m.items
+        return m.value
+
     def _settle(self) -> None:
         assert self.market is not None
-        self.book = OrderBook()
+        self.closing = False
+        outcome = self._outcome()
+        main = self.contracts[0]
+        if main.mult is None:  # estimation question that never got a reference price
+            main.mult = ct.RISK_PER_LOT / max(abs(self.market.value), 1e-9)
+        self.values = {c.id: c.payoff(outcome) for c in self.contracts if c.listed}
         self.status = "settled"
-        value = self.market.value
         results = []
         for p in self.players.values():
             if p.role != "player":
                 continue
-            pnl = round(p.cash_ticks * self.tick + p.position * value, 6)
-            results.append({"id": p.id, "name": p.name, "position": p.position,
-                            "cash": round(p.cash_ticks * self.tick, 6), "pnl": pnl,
-                            "volume": p.volume, "trades": p.trade_count})
+            by = {}
+            for c in self.contracts:
+                if not c.listed:
+                    continue
+                q, cash = p.pos.get(c.id, 0), p.cash.get(c.id, 0)
+                if q or cash:
+                    pnl = c.mult * (cash * c.tick + q * self.values[c.id])
+                    by[c.id] = {"pos": q, "pnl": round(pnl, 2)}
+            total = round(sum(v["pnl"] for v in by.values()), 2)
+            results.append({"id": p.id, "name": p.name, "bot": p.bot, "position": p.position, "pnl": total,
+                            "by_market": by, "volume": p.volume, "trades": p.trade_count})
         results.sort(key=lambda r: r["pnl"], reverse=True)
         for rank, r in enumerate(results, 1):
             r["rank"] = rank
             p = self.players[r["id"]]
-            p.total_pnl = round(p.total_pnl + r["pnl"], 6)
+            p.total_pnl = round(p.total_pnl + r["pnl"], 2)
             p.rounds += 1
             if rank == 1 and r["pnl"] > 0:
                 p.wins += 1
         self.results = results
-        self.events.append((None, {"t": "event", "kind": "settled", "value": value}))
+        self.bot_review = [
+            {"name": self.players[pid].name, "history": [[round(x, 6) for x in ci] for ci in brain.history]}
+            for pid, brain in self.brains.items() if pid in self.players
+        ]
+        self.brains = {}
+        self.bot_plans = {}
+        self.events.append((None, {"t": "event", "kind": "settled", "value": self.market.value}))
         self.dirty = True
 
     def back_to_lobby(self, actor: Player) -> None:
         self._require_host(actor)
         if self.status != "settled":
-            raise GameError("本轮还没结束")
+            raise GameError("The round is not over yet")
         self.status = "lobby"
         self.phase = 0
         self.dirty = True
 
     # ------------------------------------------------------------------ trading
-    def _to_ticks(self, price) -> int:
+    def _to_ticks(self, c: ct.Contract, price) -> int:
         try:
             price = float(price)
         except (TypeError, ValueError):
-            raise GameError("价格必须是数字")
+            raise GameError("Price must be a number")
         if not math.isfinite(price) or price < 0 or price > MAX_PRICE:
-            raise GameError("价格超出范围")
-        ticks = round(price / self.tick)
-        if abs(ticks * self.tick - price) > self.tick * 1e-6:
-            raise GameError(f"价格必须是最小变动单位 {self.tick} 的整数倍")
+            raise GameError("Price out of range")
+        ticks = round(price / c.tick)
+        if abs(ticks * c.tick - price) > c.tick * 1e-6:
+            raise GameError(f"{c.name} prices must be a multiple of {c.tick}")
         return ticks
 
     def _qty(self, qty) -> int:
         try:
             q = int(qty)
-        except (TypeError, ValueError):
-            raise GameError("数量必须是整数")
+        except (TypeError, ValueError, OverflowError):
+            raise GameError("Quantity must be a whole number")
         if q <= 0:
-            raise GameError("数量必须大于 0")
+            raise GameError("Quantity must be greater than 0")
         if q > self.settings.max_order_qty:
-            raise GameError(f"单笔数量上限为 {self.settings.max_order_qty}")
+            raise GameError(f"Max {self.settings.max_order_qty} lots per order")
         return q
 
     def _require_trader(self, p: Player) -> None:
         if self.status != "running":
-            raise GameError("现在不能交易")
+            raise GameError("Trading is closed right now")
         if p.role != "player":
-            raise GameError("主持人不能交易")
+            raise GameError("The host cannot trade their own question" if p.role == "moderator" else "You are sitting out this round")
 
-    def _check_limit(self, p: Player, side: str, qty: int, open_buy: int, open_sell: int) -> None:
-        lim = self.settings.max_position
-        if side == BUY and p.position + open_buy + qty > lim:
-            raise GameError(f"超过持仓上限 ±{lim}（含挂单）")
-        if side == SELL and -p.position + open_sell + qty > lim:
-            raise GameError(f"超过持仓上限 ±{lim}（含挂单）")
+    def _check_limit(self, p: Player, c: ct.Contract, side: str, qty: int, open_buy: int, open_sell: int) -> None:
+        lim, pos = self.settings.max_position, p.pos.get(c.id, 0)
+        if side == BUY and pos + open_buy + qty > lim:
+            raise GameError(f"{c.name}: over the ±{lim} position limit (resting orders count)")
+        if side == SELL and -pos + open_sell + qty > lim:
+            raise GameError(f"{c.name}: over the ±{lim} position limit (resting orders count)")
 
-    def place_order(self, p: Player, side: str, price, qty, ioc: bool = False) -> None:
+    def _open_orders(self, p: Player) -> int:
+        return sum(len(b.player_orders(p.id)) for b in self.books.values())
+
+    def place_order(self, p: Player, side: str, price, qty, ioc: bool = False, m: str = "main") -> None:
         self._require_trader(p)
+        c = self._listed(m)
         if side not in (BUY, SELL):
-            raise GameError("方向错误")
-        ticks, q = self._to_ticks(price), self._qty(qty)
-        if not ioc and len(self.book.player_orders(p.id)) >= MAX_OPEN_ORDERS:
-            raise GameError(f"最多同时挂 {MAX_OPEN_ORDERS} 个单")
-        self._check_limit(p, side, q, self.book.open_qty(p.id, BUY), self.book.open_qty(p.id, SELL))
-        self._apply(self.book.submit(p.id, side, ticks, q, ioc=ioc))
+            raise GameError("Side must be buy or sell")
+        ticks, q = self._to_ticks(c, price), self._qty(qty)
+        book = self.books[c.id]
+        if not ioc and self._open_orders(p) >= MAX_OPEN_ORDERS:
+            raise GameError(f"At most {MAX_OPEN_ORDERS} resting orders")
+        self._check_limit(p, c, side, q, book.open_qty(p.id, BUY), book.open_qty(p.id, SELL))
+        self._apply(c, book.submit(p.id, side, ticks, q, ioc=ioc))
 
-    def quote(self, p: Player, bid: dict | None, ask: dict | None) -> None:
-        """Replace all of the player's resting orders with a (one- or two-sided) quote."""
+    def quote(self, p: Player, bid: dict | None, ask: dict | None, m: str = "main") -> None:
+        """Replace the player's resting orders in one market with a (one- or two-sided) quote."""
         self._require_trader(p)
+        c = self._listed(m)
         legs = []
         for side, leg in ((BUY, bid), (SELL, ask)):
+            if leg and not isinstance(leg, dict):
+                raise GameError("Malformed quote")
             if leg:
-                legs.append((side, self._to_ticks(leg.get("price")), self._qty(leg.get("qty"))))
+                legs.append((side, self._to_ticks(c, leg.get("price")), self._qty(leg.get("qty"))))
         if not legs:
-            raise GameError("请至少填写一边报价")
+            raise GameError("Fill in at least one side of the quote")
         if len(legs) == 2 and legs[0][1] >= legs[1][1]:
-            raise GameError("买价必须低于卖价")
+            raise GameError("Bid must be below ask")
         for side, _, q in legs:
-            self._check_limit(p, side, q, 0, 0)
-        self.book.cancel_player(p.id)
+            self._check_limit(p, c, side, q, 0, 0)
+        book = self.books[c.id]
+        book.cancel_player(p.id)
         for side, ticks, q in legs:
-            self._apply(self.book.submit(p.id, side, ticks, q))
+            self._apply(c, book.submit(p.id, side, ticks, q))
         self.dirty = True
 
     def cancel(self, p: Player, order_id) -> None:
@@ -370,83 +583,270 @@ class Room:
             oid = int(order_id)
         except (TypeError, ValueError):
             return
-        o = self.book.orders.get(oid)
-        if o and o.player_id == p.id:
-            self.book.cancel(oid)
-            self.dirty = True
+        for book in self.books.values():
+            o = book.orders.get(oid)
+            if o and o.player_id == p.id:
+                book.cancel(oid)
+                self.dirty = True
+                return
 
-    def cancel_all(self, p: Player) -> None:
-        if self.book.cancel_player(p.id):
-            self.dirty = True
+    def cancel_at(self, p: Player, side: str, lo, hi, m: str = "main") -> None:
+        """Cancel the player's orders in one market on one side with price in [lo, hi] (inclusive)."""
+        if side not in (BUY, SELL) or not isinstance(m, str) or m not in self.books:
+            return
+        c = self.contract(m)
+        try:
+            lo_t, hi_t = math.floor(float(lo) / c.tick + 1e-9), math.ceil(float(hi) / c.tick - 1e-9)
+        except (TypeError, ValueError):
+            return
+        book = self.books[m]
+        for o in book.player_orders(p.id):
+            if o.side == side and lo_t <= o.price <= hi_t:
+                book.cancel(o.id)
+                self.dirty = True
 
-    def _apply(self, res: SubmitResult) -> None:
+    def cancel_all(self, p: Player, m: str | None = None) -> None:
+        for cid, book in self.books.items():
+            if m in (None, cid) and book.cancel_player(p.id):
+                self.dirty = True
+
+    def _apply(self, c: ct.Contract, res: SubmitResult) -> None:
         for f in res.fills:
             buyer, seller = self.players[f.buyer_id], self.players[f.seller_id]
             notional = f.price * f.qty
-            buyer.position += f.qty
-            buyer.cash_ticks -= notional
-            seller.position -= f.qty
-            seller.cash_ticks += notional
+            _update_avg(buyer, c.id, f.qty, f.price)
+            _update_avg(seller, c.id, -f.qty, f.price)
+            buyer.pos[c.id] = buyer.pos.get(c.id, 0) + f.qty
+            buyer.cash[c.id] = buyer.cash.get(c.id, 0) - notional
+            seller.pos[c.id] = seller.pos.get(c.id, 0) - f.qty
+            seller.cash[c.id] = seller.cash.get(c.id, 0) + notional
             for pl in (buyer, seller):
                 pl.volume += f.qty
                 pl.trade_count += 1
-            price = self.px(f.price)
-            rec = {"seq": len(self.trades) + 1, "ts": int(f.ts * 1000), "price": price, "qty": f.qty,
+            price = self.px(c, f.price)
+            self.last_px[c.id] = price
+            self.vol[c.id] = self.vol.get(c.id, 0) + f.qty
+            rec = {"seq": len(self.trades) + 1, "ts": int(f.ts * 1000), "m": c.id, "price": price, "qty": f.qty,
                    "aggr": f.aggressor, "buyer": buyer.name, "seller": seller.name, "phase": self.phase}
             self.trades.append(rec)
             show = self.settings.show_counterparties
             for pl, side, cp in ((buyer, BUY, seller), (seller, SELL, buyer)):
-                fill = {"ts": rec["ts"], "side": side, "price": price, "qty": f.qty,
+                fill = {"ts": rec["ts"], "m": c.id, "market": c.name, "side": side, "price": price, "qty": f.qty,
                         "cp": cp.name if show else None, "maker": (side != f.aggressor)}
                 pl.fills.append(fill)
                 del pl.fills[:-50]
                 self.events.append((pl.id, {"t": "event", "kind": "fill", **fill}))
         self.last_activity = time.time()
         self.dirty = True
+        if res.fills:
+            self.last_trade_at = time.time()
+            self._stir_bots(self.last_trade_at)
+
+    # ------------------------------------------------------------------ bots
+    # Each bot runs on its own clock. When it "thinks" it writes a short plan (cancel a stale bid,
+    # post a new one, take a mispriced offer, ...) and carries it out one step at a time.
+    def tick_bots(self, now: float) -> None:
+        if self.status != "running" or not self.brains or self.connected_count == 0:
+            return
+        speed = SPEEDS[self.settings.bot_speed]
+        for pid, brain in list(self.brains.items()):
+            p = self.players.get(pid)
+            if p is None or p.role != "player":
+                continue
+            pace = self.bot_pace.get(pid, 1.0)
+            plan = self.bot_plans.get(pid)
+            if plan:
+                if now >= self.bot_step_at.get(pid, 0):
+                    step = plan.pop(0)
+                    try:
+                        self._bot_step(p, step)
+                    except GameError:
+                        pass
+                    self.bot_step_at[pid] = now + self.rng.uniform(*speed["step"]) * pace
+                continue
+            if now >= self.bot_next.get(pid, 0):
+                restless = restlessness(now - self.last_trade_at)
+                self.bot_next[pid] = now + self.rng.uniform(*speed["think"]) * pace * (1 - 0.7 * restless)
+                self.bot_last_think[pid] = now
+                plan = self._bot_think(p, brain)
+                if plan:
+                    self.bot_plans[pid] = plan
+                    self.bot_step_at[pid] = now + self.rng.uniform(0.2, 0.8) * pace
+
+    def _wake_bot(self, pid: str, now: float) -> None:
+        """Something this bot cares about just happened (news): re-think after a short personal delay."""
+        if pid not in self.brains:
+            return
+        pace = self.bot_pace.get(pid, 1.0) * SPEEDS[self.settings.bot_speed]["react"]
+        when = now + event_delay(self.rng, pace)
+        if when < self.bot_next.get(pid, math.inf):
+            self.bot_next[pid] = when
+            self.bot_plans.pop(pid, None)
+
+    def _stir_bots(self, now: float) -> None:
+        """A trade just printed. Most bots notice and re-think after their own short delay, so the
+        quick ones move first and the rest follow over the next few seconds."""
+        for pid in self.brains:
+            if self.rng.random() > 0.75:
+                continue  # not everyone is watching every print
+            pace = self.bot_pace.get(pid, 1.0) * SPEEDS[self.settings.bot_speed]["react"]
+            when = max(now + event_delay(self.rng, pace), self.bot_last_think.get(pid, 0) + 0.8 * pace)
+            if when < self.bot_next.get(pid, math.inf):
+                self.bot_next[pid] = when
+                self.bot_plans.pop(pid, None)  # drop a stale half-done plan; it re-plans from what it sees
+
+    def _pause_bots(self, now: float) -> None:
+        """New round or phase: drop half-done plans; each bot reacts after its own delay."""
+        self.bot_plans = {}
+        react = SPEEDS[self.settings.bot_speed]["react"]
+        self.bot_next = {pid: now + reaction_delay(self.rng, self.bot_pace.get(pid, 1.0) * react)
+                         for pid in self.brains}
+
+    def _bot_think(self, p: Player, brain) -> list[tuple]:
+        s = self.settings
+        now = time.time()
+        listed = [c for c in self.contracts if c.listed]
+        est = brain.estimate(listed, self.rng)
+        restless = restlessness(now - self.last_trade_at)
+        takes, wants, probes, pulls = [], [], [], []
+        for c in listed:
+            book = self.books[c.id]
+            bb, ba = book.best_other(BUY, p.id), book.best_other(SELL, p.id)
+            mid = (self.px(c, bb) + self.px(c, ba)) / 2 if bb is not None and ba is not None else None
+            flow = flow_pressure([t for t in self.trades[-200:] if t["m"] == c.id], int(now * 1000))
+            push = brain.level.herd * self.bot_herd.get(p.id, 0.7) * flow
+            pos = p.pos.get(c.id, 0)
+            bid, ask, fair = brain.contract_quote(c, est[c.id], mid, push, pos / s.max_position, restless)
+            max_t = int((100 if c.bounded else MAX_PRICE) / c.tick)
+            bid_t = min(max(0, math.floor(bid / c.tick)), max_t - 1)
+            ask_t = min(max(bid_t + 1, math.ceil(ask / c.tick)), max_t)
+            size = min(s.max_order_qty, self.rng.choice((1, 1, 2, 2, 3)))
+            room_buy, room_sell = s.max_position - pos, s.max_position + pos
+            sd = max(est[c.id][1], c.tick)
+            # Someone is offering below what this bot would pay, or bidding above what it would sell for.
+            if ba is not None and ba <= bid_t and room_buy >= 1:
+                takes.append(((bid_t - ba) * c.tick / sd, c, BUY, ba, min(size, room_buy)))
+            if bb is not None and bb >= ask_t and room_sell >= 1:
+                takes.append(((bb - ask_t) * c.tick / sd, c, SELL, bb, min(size, room_sell)))
+            if bb is not None and ba is not None:
+                probes.append((c, BUY if fair >= mid else SELL, ba if fair >= mid else bb, room_buy, room_sell))
+            tol = max(1, round(0.25 * (ask_t - bid_t)))
+            # Orders the new view says are too generous (a bid above where it would buy now, an offer
+            # below where it would sell) get pulled first, in every market — orders are not cleared
+            # when information comes out, so a stale quote is someone else's free lunch.
+            pulls += [o.id for o in book.player_orders(p.id)
+                      if (o.side == BUY and o.price > bid_t + tol) or (o.side == SELL and o.price < ask_t - tol)]
+            wants.append((c, bid_t, ask_t, min(size, room_buy), min(size, room_sell), tol))
+        pulled = set(pulls)
+        pull_steps = [("cancel", oid) for oid in pulls]
+        if takes:
+            _, c, side, ticks, qty = max(takes, key=lambda t: t[0])
+            mine = [o for o in self.books[c.id].player_orders(p.id) if o.side == side and o.id not in pulled]
+            return pull_steps + [("cancel", o.id) for o in mine] + [("take", c.id, side, ticks, qty)]
+        # Quiet market: sometimes probe with a small trade toward its own view, which wakes the others.
+        if probes and self.rng.random() < 0.6 * restless:
+            c, side, ticks, room_buy, room_sell = self.rng.choice(probes)
+            qty = self.rng.randint(1, 2)
+            if (room_buy if side == BUY else room_sell) >= qty:
+                return pull_steps + [("take", c.id, side, ticks, qty)]
+        # Otherwise fix the quotes that are missing or stale (at most two markets per decision);
+        # leave a good side alone (keeps queue priority and stops the book from flickering).
+        # Markets where this bot has nothing resting come first, so a fresh round fills in quickly.
+        self.rng.shuffle(wants)
+        wants.sort(key=lambda w: any(o.id not in pulled for o in self.books[w[0].id].player_orders(p.id)))
+        plan: list[tuple] = list(pull_steps)
+        touched = 0
+        for c, bid_t, ask_t, bq, aq, tol in wants:
+            mine = [o for o in self.books[c.id].player_orders(p.id) if o.id not in pulled]
+            steps = []
+            for side, target, qty in ((BUY, bid_t, bq), (SELL, ask_t, aq)):
+                existing = [o for o in mine if o.side == side]
+                if qty >= 1 and len(existing) == 1 and abs(existing[0].price - target) <= tol:
+                    continue
+                steps += [("cancel", o.id) for o in existing]
+                if qty >= 1:
+                    steps.append(("place", c.id, side, target, qty))
+            if steps:
+                plan += steps
+                touched += 1
+                if touched >= 3:
+                    break
+        return plan
+
+    def _bot_step(self, p: Player, step: tuple) -> None:
+        kind = step[0]
+        if kind == "cancel":
+            self.cancel(p, step[1])
+        elif kind == "place":
+            _, cid, side, ticks, qty = step
+            c = self.contract(cid)
+            self.place_order(p, side, self.px(c, ticks), qty, m=cid)
+        elif kind == "take":
+            _, cid, side, ticks, qty = step
+            c = self.contract(cid)
+            best = self.books[cid].best_other(SELL if side == BUY else BUY, p.id)
+            still_there = best is not None and (best <= ticks if side == BUY else best >= ticks)
+            if still_there:  # someone may have been quicker
+                self.place_order(p, side, self.px(c, ticks), qty, ioc=True, m=cid)
 
     # ------------------------------------------------------------------ views
-    def px(self, ticks: int) -> float:
-        v = ticks * self.tick
-        return int(round(v)) if self.tick >= 1 else round(v, 4)
+    def px(self, c: ct.Contract, ticks: int) -> float:
+        v = ticks * c.tick
+        return int(round(v)) if c.tick >= 1 else round(v, 6)
 
     def public_trade(self, t: dict) -> dict:
         if self.settings.show_counterparties or self.status == "settled":
             return t
         return {k: v for k, v in t.items() if k not in ("buyer", "seller")}
 
+    def _market_view(self, c: ct.Contract) -> dict:
+        book = self.books.get(c.id)
+        v = c.view()
+        if book is not None:
+            bb, ba = book.best(BUY), book.best(SELL)
+            v.update(bids=[[self.px(c, p), q, n] for p, q, n in book.levels(BUY, BOOK_DEPTH)],
+                     asks=[[self.px(c, p), q, n] for p, q, n in book.levels(SELL, BOOK_DEPTH)],
+                     best_bid=self.px(c, bb) if bb is not None else None,
+                     best_ask=self.px(c, ba) if ba is not None else None)
+        else:
+            v.update(bids=[], asks=[], best_bid=None, best_ask=None)
+        v.update(last=self.last_px.get(c.id), volume=self.vol.get(c.id, 0),
+                 value=self.values.get(c.id) if self.status == "settled" else None)
+        return v
+
     def public_snapshot(self) -> dict:
         m = self.market
-        bb, ba = self.book.best(BUY), self.book.best(SELL)
+        s = self.settings
+        live = self.status != "lobby" and m is not None
         snap = {
             "code": self.code,
             "status": self.status,
             "round": self.round,
             "host_id": self.host_id,
-            "settings": asdict(self.settings),
+            "settings": asdict(s),
             "categories": CATEGORIES,
             "ticks": TICKS,
+            "item_range": list(ITEM_RANGE),
+            "catalog": ct.catalog(s.market, s.count),
+            "presets": [{"name": n, "keys": ct.valid_extra(s.market, s.count, k)} for n, k in ct.PRESETS[s.market]],
+            "max_extra": ct.MAX_EXTRA,
             "phase": self.phase,
             "phase_ends_at": int(self.phase_ends_at * 1000),
+            "closing": self.closing,
             "now": int(time.time() * 1000),
-            "market": m.describe() if m and self.status != "lobby" else None,
-            "reveal": m.public_state() if m and self.status != "lobby" else None,
-            "final": m.final_state() if m and self.status == "settled" else None,
-            "tick": self.tick,
-            "book": {
-                "bids": [[self.px(p), q, n] for p, q, n in self.book.levels(BUY, 25)],
-                "asks": [[self.px(p), q, n] for p, q, n in self.book.levels(SELL, 25)],
-            },
-            "best_bid": self.px(bb) if bb is not None else None,
-            "best_ask": self.px(ba) if ba is not None else None,
-            "last": self.trades[-1]["price"] if self.trades else None,
-            "volume": sum(t["qty"] for t in self.trades),
+            "market": m.describe() if live else None,
+            "reveal": m.public_state() if live else None,
+            "final": m.final_state() if live and self.status == "settled" else None,
+            "markets": [self._market_view(c) for c in self.contracts] if live else [],
             "trade_count": len(self.trades),
             "players": [
-                {"id": p.id, "name": p.name, "connected": p.connected, "role": p.role,
+                {"id": p.id, "name": p.name, "connected": p.connected, "role": p.role, "bot": p.bot,
                  "total_pnl": p.total_pnl, "rounds": p.rounds, "wins": p.wins}
                 for p in sorted(self.players.values(), key=lambda p: p.index)
             ],
             "results": self.results if self.status == "settled" else None,
+            "bot_review": self.bot_review if self.status == "settled" else None,
+            "max_bots": MAX_BOTS,
         }
         # The custom question's answer/hints are secret: only the host sees them (via private_snapshot).
         for k in ("custom_question", "custom_answer", "custom_hints", "custom_unit"):
@@ -460,27 +860,43 @@ class Room:
             hint = m.private_info(p.index)
         elif m and p.role == "moderator":
             hint = {"type": "answer", "value": m.value}
+        orders = []
+        for c in self.contracts:
+            book = self.books.get(c.id)
+            if book is None:
+                continue
+            for o in book.player_orders(p.id):
+                orders.append({"id": o.id, "m": c.id, "side": o.side, "price": self.px(c, o.price), "qty": o.qty,
+                               "remaining": o.remaining})
+        tick_of = {c.id: c.tick for c in self.contracts}
         return {
             "id": p.id,
             "name": p.name,
             "role": p.role,
             "is_host": p.id == self.host_id,
-            "position": p.position,
-            "cash": round(p.cash_ticks * self.tick, 6),
+            "pos": dict(p.pos),
+            "cash": {cid: round(v * tick_of.get(cid, 1), 6) for cid, v in p.cash.items()},
+            "avg": {cid: round(v * tick_of.get(cid, 1), 6) for cid, v in p.avg.items()},
             "volume": p.volume,
-            "orders": [{"id": o.id, "side": o.side, "price": self.px(o.price), "qty": o.qty,
-                        "remaining": o.remaining} for o in self.book.player_orders(p.id)],
+            "orders": orders,
             "hint": hint,
             "fills": p.fills[-30:],
             "secret_settings": ({k: getattr(self.settings, k) for k in
                                  ("custom_question", "custom_answer", "custom_hints", "custom_unit")}
-                                if p.id == self.host_id else None),
+                                if p.id == self.host_id and not self._trading_host(p) else None),
         }
 
     # ------------------------------------------------------------------ helpers
+    def _custom_question(self) -> bool:
+        return self.settings.market == "fermi" and self.settings.fermi_mode == "custom"
+
+    def _trading_host(self, p: Player) -> bool:
+        """A trader who became host mid-round (the setter left) must not see the custom answer."""
+        return self.status == "running" and p.role == "player"
+
     def _require_host(self, p: Player) -> None:
         if p.id != self.host_id:
-            raise GameError("只有房主可以这样做")
+            raise GameError("Only the host can do that")
 
     def _broadcast_info(self, text: str) -> None:
         self.events.append((None, {"t": "event", "kind": "info", "text": text}))

@@ -49,15 +49,13 @@ class RandomSumMarket:
 
     def describe(self) -> dict:
         if self.source == "cards":
-            title = f"{self.count} 张牌的点数之和"
-            detail = "从一副 52 张牌中不放回抽取，A=1，J=11，Q=12，K=13。"
-            ev = self.count * 7
+            title = f"Sum of {self.count} cards"
+            detail = "Drawn from one 52-card deck without replacement. A=1, J=11, Q=12, K=13."
         else:
-            title = f"{self.count} 个 {self.sides} 面骰子的点数之和"
-            detail = f"每个骰子点数为 1–{self.sides}，等概率。"
-            ev = self.count * (self.sides + 1) / 2
+            title = f"Sum of {self.count} {self.sides}-sided dice"
+            detail = f"Each die shows 1–{self.sides} with equal probability."
         return {"kind": self.kind, "source": self.source, "title": title, "detail": detail,
-                "count": self.count, "prior_ev": ev, "unit": ""}
+                "count": self.count, "unit": ""}
 
     def private_info(self, player_index: int) -> dict | None:
         if not self.private_hints:
@@ -88,8 +86,9 @@ class FermiMarket:
     kind = "fermi"
 
     def __init__(self, question: str, answer: float, unit: str, hints: list[str], category: str = "",
-                 note: str = ""):
+                 note: str = "", bounds: list | None = None):
         self.question = question
+        self.bounds = bounds or [(None, None)] * len(hints)  # numeric meaning of each hint, for bots
         self.value = answer
         self.unit = unit
         self.hints = hints
@@ -104,7 +103,7 @@ class FermiMarket:
         idx = rng.choice(fresh)
         q = QUESTIONS[idx]
         return cls(q["q"], q["answer"], q.get("unit", ""), list(q.get("hints", [])), q["category"],
-                   q.get("note", "")), idx
+                   q.get("note", ""), list(q.get("bounds", []))), idx
 
     def describe(self) -> dict:
         return {"kind": self.kind, "title": self.question, "detail": self.category, "unit": self.unit,
