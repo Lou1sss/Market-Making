@@ -268,6 +268,16 @@ class EventMarket:
             it.public = it.resolved = True
         return {"type": "news", "items": [it.view() for it in batch], "late": late} if batch else None
 
+    def reveal_rest(self) -> dict | None:
+        """Closing period: every remaining item comes out with its effect."""
+        items, late = [], []
+        while self.revealed < len(self.batches):
+            r = self.reveal_next()
+            if r:
+                items += r["items"]
+                late += r["late"]
+        return {"type": "news", "items": items, "late": late} if items else None
+
     def public_state(self) -> dict:
         return {"news": [it.view() for it in self.items if it.public], "base": BASE}
 

@@ -191,11 +191,13 @@ function onMessage(m) {
 
 function onEvent(e) {
   if (e.kind === "fill") {
+    Sound.fill(e.side);
     const verb = e.side === "buy" ? "Bought" : "Sold";
     toast(`${verb} ${e.qty} ${e.market} @ ${fmtPx(e.price, tickOf(e.m))}${e.cp ? ` from ${e.cp}` : ""}${e.maker ? " · your order was hit" : ""}`, e.side);
     const lad = S.ladders.get(e.m);
     if (lad) { lad.el.classList.remove("hit"); void lad.el.offsetWidth; lad.el.classList.add("hit"); }
   } else if (e.kind === "phase") {
+    Sound.phase();
     let text = `Phase ${e.phase}`;
     if (e.reveal?.type === "items") text += " · revealed " + e.reveal.items.map((i) => i.label).join(" ");
     if (e.reveal?.type === "hint") text += " · new hint: " + e.reveal.hint;
@@ -203,9 +205,13 @@ function onEvent(e) {
     if (e.cancelled) text += ". All orders were cancelled";
     toast(text, "reveal");
   } else if (e.kind === "news") {
+    Sound.news();
     toast(`News: ${e.item.headline} (${e.item.estimate})`, "reveal");
   } else if (e.kind === "closing") {
+    Sound.closing();
     let text = `Last phase over. ${e.seconds} s to close, with no new information`;
+    if (e.reveal?.type === "items") text += " · revealed " + e.reveal.items.map((i) => i.label).join(" ");
+    if (e.reveal?.type === "hint") text += " · last hint: " + e.reveal.hint;
     if (e.reveal?.type === "news") text += " · effects: " + effectsText(e.reveal);
     toast(text, "reveal");
   } else if (e.kind === "start") {
@@ -246,6 +252,7 @@ function render(prevStatus) {
     renderGame(prevStatus);
   }
   document.title = `${p.code} · Market Making`;
+  renderCoach();
 }
 
 /* ---------------- top bar ---------------- */
@@ -348,7 +355,7 @@ function renderLobby() {
   const items = s.market === "cards" ? "card" : "die";
   if (s.market === "cards" || s.market === "dice") {
     mf += ctl.seg("count", s.market === "cards" ? "Cards (= phases)" : "Dice (= phases)", [3, 4, 5, 6, 7, 8].map((n) => [n, n]), s.count,
-      `One turns over each phase; the last stays hidden until settlement.`, "num");
+      `One turns over each phase; the last turns over when the closing period starts.`, "num");
     if (s.market === "dice") mf += ctl.stepper("sides", "Faces per die", s.sides);
     mf += ctl.sw("private_hints", `Each player privately sees one ${items}`, s.private_hints);
   } else if (s.market === "fermi") {
@@ -1078,15 +1085,101 @@ function setActive(id) {
   renderChart();
 }
 
+/* keyboard trading: acts on the ladder under the mouse, else the active market */
 document.addEventListener("keydown", (e) => {
-  if (e.metaKey || e.ctrlKey || e.altKey || $("view-game").hidden) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+  if (e.key === "?") { toggleKeys(); e.preventDefault(); return; }
+  if (e.key === "Escape") { toggleKeys(false); return; }
+  if ($("view-game").hidden || !S.pub) return;
   const id = S.hoverM || S.active;
-  const lad = S.ladders.get(id);
-  if (!lad) return;
-  if (e.key === "c" || e.key === "C") lad.recenter();
-  if (e.key === "x" || e.key === "X") send({ t: "cancel_all", m: id });
+  const lad = S.ladders.get(id), m = mkt(id);
+  if (!lad || !m) return;
+  const k = e.key.toLowerCase();
+  const qty = Number(lad.q(".lad-qty").value) || 1;
+  if (k === "c") lad.recenter();
+  else if (k === "x") send({ t: "cancel_all", m: id });
+  else if (k === "b") {
+    if (m.best_ask == null) toast(`No offer to buy in ${m.name}`, "error");
+    else send({ t: "order", m: id, side: "buy", price: m.best_ask, qty, ioc: true });
+  } else if (k === "s") {
+    if (m.best_bid == null) toast(`No bid to sell to in ${m.name}`, "error");
+    else send({ t: "order", m: id, side: "sell", price: m.best_bid, qty, ioc: true });
+  } else if (k === "j") {
+    const bid = m.best_bid != null ? { price: m.best_bid, qty } : null;
+    const ask = m.best_ask != null ? { price: m.best_ask, qty } : null;
+    if (!bid && !ask) toast(`Nothing to join in ${m.name}`, "error");
+    else send({ t: "quote", m: id, bid, ask });
+  } else if (/^[1-9]$/.test(e.key)) {
+    lad.q(".lad-qty").value = e.key;
+  } else return;
+  e.preventDefault();
 });
+
+function toggleKeys(show) {
+  const panel = $("keys-panel");
+  const open = show ?? panel.hidden;
+  panel.hidden = !open;
+  $("btn-keys").setAttribute("aria-expanded", String(open));
+}
+$("btn-keys").addEventListener("click", () => toggleKeys());
+document.addEventListener("click", (e) => {
+  if (!$("keys-panel").hidden && !e.target.closest("#keys-panel, #btn-keys")) toggleKeys(false);
+});
+
+/* sound cues: off by default; tones are synthesized, no files */
+const Sound = {
+  on: store.get("mm:sound") === true,
+  ctx: null,
+  ensure() {
+    if (!this.ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      this.ctx = new AC();
+    }
+    if (this.ctx.state === "suspended") this.ctx.resume();
+    return this.ctx;
+  },
+  play(notes, type = "sine") {
+    if (!this.on) return;
+    const ctx = this.ensure();
+    if (!ctx) return;
+    let t = ctx.currentTime + 0.01;
+    for (const [f, d] of notes) {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = type;
+      o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.13, t + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+      o.connect(g).connect(ctx.destination);
+      o.start(t);
+      o.stop(t + d + 0.03);
+      t += d * 0.85;
+    }
+  },
+  fill(side) { this.play(side === "buy" ? [[880, 0.08], [1175, 0.12]] : [[660, 0.08], [495, 0.12]], "triangle"); },
+  news() { this.play([[740, 0.07], [740, 0.09]]); },
+  phase() { this.play([[523, 0.09], [659, 0.09], [784, 0.14]]); },
+  closing() { this.play([[784, 0.11], [659, 0.11], [523, 0.22]]); },
+};
+const SPEAKER = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4z"/>';
+function renderSoundBtn() {
+  const b = $("btn-sound");
+  b.innerHTML = SPEAKER + (Sound.on ? '<path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>' : '<path d="m16 9 5 6"/><path d="m21 9-5 6"/></svg>');
+  b.title = Sound.on ? "Sound on" : "Sound off";
+  b.setAttribute("aria-label", Sound.on ? "Turn sound off" : "Turn sound on");
+  b.setAttribute("aria-pressed", String(Sound.on));
+}
+$("btn-sound").addEventListener("click", () => {
+  Sound.on = !Sound.on;
+  store.set("mm:sound", Sound.on);
+  if (Sound.on) { Sound.ensure(); Sound.play([[660, 0.07], [880, 0.1]]); }
+  renderSoundBtn();
+});
+document.addEventListener("pointerdown", () => { if (Sound.on) Sound.ensure(); }, { once: true });
+renderSoundBtn();
+
 let layoutTimer = null;
 window.addEventListener("resize", () => { clearTimeout(layoutTimer); layoutTimer = setTimeout(layoutLadders, 80); });
 
@@ -1292,7 +1385,9 @@ function renderResults() {
     .map((x) => `<div class="vchip" title="${esc(x.desc || "")}"><span>${esc(x.name)}</span><b>${fmtNum(x.value, 4)}</b></div>`).join(""));
 
   const mine = p.results.find((r) => r.id === me.id);
+  const hasReview = !!me.review;
   const actions = `<div class="res-actions">${me.is_host ? '<button class="btn primary" data-action="lobby">Back to the lobby</button>' : '<span class="muted-sm">Waiting for the host to start the next round…</span>'}
+    ${hasReview ? `<button class="btn" data-action="review" aria-expanded="${!$("review").hidden}">${$("review").hidden ? "Open full review" : "Hide full review"}</button>` : ""}
     <button class="btn" data-action="trades">See the trades</button></div>`;
   if (mine) {
     const by = mine.by_market || {};
@@ -1307,6 +1402,7 @@ function renderResults() {
         <div class="rank">#<b>${mine.rank}</b> of ${p.results.length}</div></div>
       ${ids.length ? `<div class="bym">${bars}</div>` : '<p class="muted-sm" style="margin:0">You did not trade this round.</p>'}
       <div class="mine-meta"><span>${plural(mine.trades, "trade")}</span><span>${plural(mine.volume, "lot")} traded</span></div>
+      ${reviewSummaryHTML(me.review, p)}
       ${actions}`);
   } else {
     setHTML($("r-mine"), `<div><div class="eyebrow">Your round</div><p style="margin:8px 0 0">${me.role === "moderator" ? "You moderated this round." : "You sat out this round."}</p></div>${actions}`);
@@ -1329,13 +1425,175 @@ function renderResults() {
       <td class="${signCls(r.pnl)}">${fmtSigned(r.pnl, 1) || "0.0"}</td><td class="${signCls(pl.total_pnl)}">${fmtSigned(pl.total_pnl, 1) || "0.0"}</td><td>${r.volume}</td></tr>`;
   }).join("") || '<tr><td></td><td colspan="4" style="color:var(--muted)">Nobody traded this round</td></tr>');
   renderBotReview();
+  if (S.reviewRound !== p.round) { S.reviewRound = p.round; $("review").hidden = true; S.reviewAll = false; }
+  else if (!$("review").hidden) renderReview();
+}
+
+/* ---------------- post-round review ----------------
+   Recorded on the server during the round and sent only after settlement. Layer 1 is the summary in
+   "Your round"; layer 2 opens on demand; sections that don't apply are left out. */
+function parityApplies(p) {
+  const ids = new Set((p.markets || []).filter((m) => m.listed).map((m) => m.id));
+  return ids.has("main") && ids.has("call") && ids.has("put");
+}
+
+function reviewSummaryHTML(rv, p) {
+  if (!rv) return "";
+  if (!rv.fills.length) return `<p class="muted-sm" style="margin:0">You did not trade this round, so there is nothing to review.</p>`;
+  const mid = p.market.kind === "fermi";
+  const tiles = [
+    [mid ? "Edge vs mid" : "Edge", rv.edge, "Judgement: what your trades were worth when you made them"],
+    ["Luck", rv.luck, "What the rest of the round's information did to you"],
+  ];
+  if (rv.maker_lots) tiles.push(["After hits", rv.markout_per_lot, "Average points per lot, 10 s after your quotes were hit", "/lot"]);
+  const arbs = p.arbs || [];
+  if (parityApplies(p)) tiles.push(["Parity gaps", arbs.length, "Call − Put strayed from main − strike", "", true]);
+  const tilesHTML = tiles.map(([k, v, title, unit = "", plain = false]) =>
+    `<div class="rv-tile" title="${esc(title)}"><span>${k}</span><b class="${plain ? "" : signCls(v)}">${plain ? v : (fmtSigned(v, 1) || "0.0") + (unit ? `<small>${unit}</small>` : "")}</b></div>`).join("");
+  const lines = [];
+  const E = fmtSigned(rv.edge, 1), L = fmtSigned(rv.luck, 1);
+  const vs = mid ? " (against the market mid, since an estimate has no fair value until it settles)" : "";
+  if (rv.edge >= 0 && rv.luck < 0) lines.push(`Your trades were well priced (${E})${vs}, but the rest of the round went against you (${L}).`);
+  else if (rv.edge >= 0) lines.push(`Your trades were well priced (${E})${vs}, and the rest of the round helped too (${L}).`);
+  else if (rv.luck >= 0) lines.push(`You traded at worse than fair prices (${E})${vs}; the rest of the round bailed you out (${L}).`);
+  else lines.push(`You traded at worse than fair prices (${E})${vs}, and the rest of the round didn't help (${L}).`);
+  if (rv.maker_lots >= 3 && rv.markout_per_lot != null && rv.markout_per_lot < -1) lines.push("When your quotes were hit, the price usually moved against you: quote wider, or pull quotes sooner when news is due.");
+  else if (arbs.length) lines.push(`${plural(arbs.length, "parity gap")} between Call, Put and the main market went untaken.`);
+  return `<div class="rv-summary">${tilesHTML}</div><p class="rv-insight">${lines.map(esc).join(" ")}</p>`;
+}
+
+function payoffAt(spec, x) {
+  switch (spec?.type) {
+    case "main": return x;
+    case "call": return Math.max(x - spec.k, 0);
+    case "put": return Math.max(spec.k - x, 0);
+    case "straddle": return Math.abs(x - spec.k);
+    case "binary": return x > spec.k ? 100 : 0;
+    case "band": return x > spec.lo && x < spec.hi ? 100 : 0;
+    default: return null;
+  }
+}
+
+function svgChart({ w = 560, h = 220, xs, series, xLabel, xFmt, yFmt, vlines = [], points = [], log = false }) {
+  const L = 48, R = 12, T = 12, B = 26;
+  const all = series.flatMap((s) => s.ys).concat(points.map((p) => p.y)).filter((v) => v != null && isFinite(v));
+  let lo = Math.min(...all), hi = Math.max(...all);
+  if (series.some((s) => s.zero)) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+  if (hi === lo) { hi += 1; lo -= 1; }
+  const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+  const tx = log ? Math.log : (v) => v;
+  const x0 = tx(xs[0]), x1 = tx(xs[xs.length - 1]);
+  const X = (v) => L + ((tx(v) - x0) / (x1 - x0 || 1)) * (w - L - R);
+  const Y = (v) => T + (1 - (v - lo) / (hi - lo)) * (h - T - B);
+  let g = "";
+  for (let k = 0; k <= 4; k++) {
+    const v = lo + ((hi - lo) * k) / 4;
+    g += `<line x1="${L}" x2="${w - R}" y1="${Y(v)}" y2="${Y(v)}" class="g-grid"/><text x="${L - 6}" y="${Y(v) + 4}" text-anchor="end" class="g-tick">${yFmt(v)}</text>`;
+  }
+  if (series.some((s) => s.zero)) g += `<line x1="${L}" x2="${w - R}" y1="${Y(0)}" y2="${Y(0)}" class="g-axis"/>`;
+  for (let k = 0; k <= 4; k++) {
+    const v = log ? Math.exp(x0 + ((x1 - x0) * k) / 4) : xs[0] + ((xs[xs.length - 1] - xs[0]) * k) / 4;
+    g += `<text x="${X(v)}" y="${h - 8}" text-anchor="middle" class="g-tick">${xFmt(v)}</text>`;
+  }
+  for (const vl of vlines) g += `<line x1="${X(vl.x)}" x2="${X(vl.x)}" y1="${T}" y2="${h - B}" class="${vl.cls}"/>${vl.label ? `<text x="${X(vl.x) + 4}" y="${T + 10}" class="g-tick">${esc(vl.label)}</text>` : ""}`;
+  for (const s of series) {
+    let d = "";
+    xs.forEach((x, i) => { const y = s.ys[i]; if (y == null) return; d += (d ? "L" : "M") + X(x).toFixed(1) + "," + Y(y).toFixed(1); });
+    g += `<path d="${d}" class="${s.cls}"/>`;
+  }
+  for (const pt of points) g += `<circle cx="${X(pt.x)}" cy="${Y(pt.y)}" r="4" class="${pt.cls}"><title>${esc(pt.title || "")}</title></circle>`;
+  return `<svg class="rv-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(xLabel)}">${g}</svg>`;
+}
+
+function renderReview() {
+  const p = S.pub, me = S.me, rv = me.review, m = p.market;
+  if (!rv || p.status !== "settled") return;
+  const v = p.final.value;
+  const markets = p.markets || [];
+
+  // 1. risk at the end: P&L against where it could have settled
+  const axis = markets.filter((c) => c.listed && payoffAt(c.spec, 1) != null && ((me.pos[c.id] || 0) || (me.cash[c.id] || 0)));
+  const stats = markets.filter((c) => c.listed && c.spec?.type === "stat" && (me.pos[c.id] || 0));
+  let lo, hi, log = false;
+  if (m.kind === "random") { lo = m.count; hi = m.count * (m.source === "dice" ? p.settings.sides : 13); }
+  else if (m.kind === "events") { lo = 0; hi = 100; }
+  else {
+    const ref = [v, ...axis.map((c) => c.spec.k ?? c.spec.lo).filter((x) => x > 0), ...axis.map((c) => me.avg?.[c.id]).filter((x) => x > 0)];
+    lo = Math.min(...ref) / 3; hi = Math.max(...ref) * 3; log = lo > 0;
+  }
+  const n = 240;
+  const xs = Array.from({ length: n + 1 }, (_, i) => (log ? Math.exp(Math.log(lo) + ((Math.log(hi) - Math.log(lo)) * i) / n) : lo + ((hi - lo) * i) / n));
+  const total = (x) => axis.reduce((a, c) => a + (c.mult || 0) * ((me.cash[c.id] || 0) + (me.pos[c.id] || 0) * payoffAt(c.spec, x)), 0);
+  let pnlHTML;
+  if (!axis.length && !stats.length) pnlHTML = `<p class="muted-sm">You held no position at the end.</p>`;
+  else {
+    pnlHTML = axis.length ? svgChart({ xs, series: [{ ys: xs.map(total), cls: "g-line", zero: true }], xLabel: "Points against settlement value",
+      xFmt: (x) => fmtNum(x, x < 10 ? 1 : 0), yFmt: (y) => fmtSigned(y, 0) || "0", log,
+      vlines: [{ x: v, cls: "g-settle", label: `settled ${fmtNum(v, 2)}` }],
+      points: [{ x: v, y: total(v), cls: "g-dot", title: `At ${fmtNum(v, 2)}: ${fmtSigned(total(v), 1)} pts` }] }) : "";
+    if (axis.length) pnlHTML += `<p class="muted-sm">Includes ${axis.map((c) => esc(c.name)).join(", ")}. At the actual settlement: <b class="${signCls(total(v))}">${fmtSigned(total(v), 1) || "0"} pts</b>.</p>`;
+    if (stats.length) pnlHTML += `<p class="muted-sm">${stats.map((c) => `${esc(c.name)}: ${fmtSigned(me.pos[c.id], 0)} lots, ${fmtSigned((c.mult || 0) * me.pos[c.id], 2)} pts per unit it settles higher`).join(" · ")} (not on this axis).</p>`;
+  }
+  setHTML($("rv-pnl"), pnlHTML);
+
+  // 2. price timeline with your fills
+  const tr = S.trades.filter((t) => t.m === "main");
+  const mine = rv.fills.filter((f) => f.m === "main");
+  if (tr.length < 2) setHTML($("rv-time"), `<p class="muted-sm">Too few trades in the main market to draw.</p>`);
+  else {
+    const t0 = tr[0].ts, t1 = tr[tr.length - 1].ts;
+    const txs = tr.map((t) => t.ts);
+    const phases = [];
+    for (let i = 1; i < tr.length; i++) if (tr[i].phase !== tr[i - 1].phase) phases.push({ x: (tr[i].ts + tr[i - 1].ts) / 2, cls: "g-phase" });
+    const mmss = (ms) => { const s2 = Math.round((ms - t0) / 1000); return `${Math.floor(s2 / 60)}:${String(s2 % 60).padStart(2, "0")}`; };
+    setHTML($("rv-time"), svgChart({ xs: txs, series: [{ ys: tr.map((t) => t.price), cls: "g-line" }], xLabel: "Main market trades over time",
+      xFmt: mmss, yFmt: (y) => fmtNum(y, 1), vlines: phases,
+      points: mine.filter((f) => f.ts >= t0 && f.ts <= t1).map((f) => ({ x: f.ts, y: f.price, cls: f.side === "buy" ? "g-buy" : "g-sell", title: `${f.side === "buy" ? "Bought" : "Sold"} ${f.qty} @ ${f.price}` })) })
+      + `<p class="muted-sm"><span class="lg buy"></span>your buys <span class="lg sell"></span>your sells <span class="lg ph"></span>phase change · settled at ${fmtNum(v, 2)}</p>`);
+  }
+
+  // 3. trade quality: best and worst few (or all)
+  const scored = rv.fills.filter((f) => f.edge != null).slice().sort((a, b) => b.edge - a.edge);
+  let rows = scored;
+  if (!S.reviewAll && scored.length > 6) rows = [...scored.slice(0, 3), null, ...scored.slice(-3)];
+  $("rv-trades-note").textContent = `${plural(rv.fills.length, "fill")} · edge ${fmtSigned(rv.edge, 1) || "0"} pts`;
+  setHTML($("rv-trades"), scored.length ? `<div class="table-wrap"><table class="rtable rv-table"><thead><tr><th>Time</th><th>Market</th><th>Trade</th><th>${m.kind === "fermi" ? "Fair / mid" : "Fair then"}</th><th>Edge</th></tr></thead><tbody>${
+    rows.map((f) => f ? `<tr><td>${fmtTime(f.ts)}</td><td>${esc(mktName(f.m))}${f.maker ? ' <span class="badge">passive</span>' : ""}</td>
+      <td class="${f.side === "buy" ? "pos" : "neg"}">${f.side === "buy" ? "B" : "S"} ${f.qty} @ ${fmtPx(f.price, tickOf(f.m))}</td>
+      <td>${fmtNum(f.fair, 2)}${f.fair_kind === "mid" ? ' <small class="muted-sm">mid</small>' : ""}</td>
+      <td class="${signCls(f.edge)}">${fmtSigned(f.edge, 1) || "0"}</td></tr>` : `<tr><td></td><td colspan="4" class="muted-sm">…</td></tr>`).join("")
+  }</tbody></table></div>${scored.length > 6 ? `<button class="link-btn" data-show-all>${S.reviewAll ? "Show best and worst only" : `Show all ${scored.length}`}</button>` : ""}
+    <p class="muted-sm">Edge = multiplier × (fair − price) per lot, from what was public at that moment${m.kind === "fermi" ? "; for an estimate, the market mid stands in for fair" : ""}.</p>`
+    : `<p class="muted-sm">No priced trades to show.</p>`);
+
+  // 4. markouts after passive fills
+  const makers = rv.fills.filter((f) => f.maker && f.markout_pts != null).sort((a, b) => a.markout_pts - b.markout_pts);
+  $("rv-markout-box").hidden = !makers.length;
+  const mo = rv.markout_per_lot;
+  const moText = Math.abs(mo) < 0.05 ? "barely moved" : `moved <b class="${signCls(mo)}">${fmtNum(Math.abs(mo), 2)} pts per lot ${mo < 0 ? "against you" : "in your favour"}</b>`;
+  if (makers.length) setHTML($("rv-markout"), `<p>Ten seconds after your quotes were hit (${plural(rv.maker_lots, "lot")}), the mid ${moText} on average${mo < -0.5 ? ": the traders hitting you tended to know something" : ""}.</p>
+    <ul class="rv-list">${makers.slice(0, 3).map((f) => `<li>${fmtTime(f.ts)} · ${esc(mktName(f.m))} · ${f.side === "buy" ? "your bid" : "your offer"} at ${fmtPx(f.price, tickOf(f.m))} hit · <span class="${signCls(f.markout_pts)}">${fmtSigned(f.markout_pts, 1)} pts</span></li>`).join("")}</ul>`);
+
+  // 5. parity gaps
+  const arbs = p.arbs || [];
+  $("rv-arbs-box").hidden = !parityApplies(p);
+  setHTML($("rv-arbs"), arbs.length ? `<ul class="rv-list">${arbs.map((a) => `<li>${fmtTime(a.ts)} · phase ${a.phase} · gap ${fmtNum(a.gap, 2)} · ${esc(a.how)}</li>`).join("")}</ul>
+    <p class="muted-sm">Call − Put should equal main − strike (${fmtNum(arbs[0].k, 2)}). Doing all three legs locks in the gap, in price units.</p>`
+    : `<p class="muted-sm">No parity gaps wider than the threshold this round.</p>`);
 }
 
 $("results").addEventListener("click", (e) => {
+  if (e.target.closest("[data-show-all]")) { S.reviewAll = !S.reviewAll; renderReview(); return; }
   const a = e.target.closest("[data-action]");
   if (!a) return;
   if (a.dataset.action === "lobby") send({ t: "lobby" });
   if (a.dataset.action === "trades") { showTab("tape"); $("tabs").scrollIntoView({ behavior: "smooth", block: "center" }); }
+  if (a.dataset.action === "review") {
+    $("review").hidden = !$("review").hidden;
+    a.textContent = $("review").hidden ? "Open full review" : "Hide full review";
+    a.setAttribute("aria-expanded", String(!$("review").hidden));
+    if (!$("review").hidden) { renderReview(); $("review").scrollIntoView({ behavior: "smooth", block: "start" }); }
+  }
 });
 
 function renderBotReview() {
@@ -1364,6 +1622,73 @@ function renderBotReview() {
   const inv = (t) => (useLog ? Math.exp(t) : t);
   setHTML($("bot-review-rows"), html + `<div class="ci-axis"><span>${sig(inv(lo + pad))}</span><span>truth ${sig(v)}${useLog ? " · log scale" : ""}</span><span>${sig(inv(hi - pad))}</span></div>`);
 }
+
+/* ---------------- guided tutorial ----------------
+   Only in rooms created with "Practice with a guided tutorial". Each step either waits for the player
+   to do something (it advances by itself) or has a Next button. Skip ends it for this room. */
+const COACH = [
+  { text: "Welcome to the practice room. Three slow bots will trade against you on the sum of 5 cards. Press Start round when you're ready.",
+    wait: "Waiting for you to start the round", done: (p) => p.status !== "lobby" },
+  { text: "This is the price ladder. Prices run down the middle; buyers' bids sit on the left in green, sellers' asks on the right in red. The rows with a coloured edge are the best bid and the best ask.",
+    next: true },
+  { text: "Post a bid: click the left half of a row a little below the best bid. It rests in the book until someone sells to you.",
+    wait: "Waiting for your bid", done: (p, me) => me.orders.some((o) => o.side === "buy") },
+  { text: "Your order shows as a blue tag in the My bids column. Click the tag to cancel it.",
+    wait: "Waiting for you to cancel", done: (p, me) => !me.orders.some((o) => o.side === "buy") },
+  { text: "Now buy right away: hover over the ladder and press B. That buys at the best ask, the cheapest price someone is selling at.",
+    wait: "Waiting for a trade", done: (p, me, base) => me.fills.length > base.fills },
+  { text: "Your position and average entry price now show in the ladder header and in Marked P&L on the right; the dashed AVG line marks your average on the ladder.",
+    next: true },
+  { text: "When the phase timer runs out, one card turns over at the top. Use it to rethink what the sum is worth and move your quotes: orders are not cancelled for you.",
+    wait: "Waiting for the next phase", done: (p) => p.phase >= 2 || p.closing || p.status === "settled" },
+  { text: "Keep trading through the remaining phases. After the last one, a short closing period turns over the last card and adds no new information, then everything settles.",
+    wait: "Waiting for the round to settle", done: (p) => p.status === "settled" },
+  { text: "Round over. Your result and a short review are at the top; open the full review to see where your points came from. That's the tutorial: start another round from the lobby whenever you like.",
+    finish: true },
+];
+
+function coachState() {
+  const key = "mm:coach:" + S.pub.code;
+  return { key, st: store.get(key) || { step: 0, done: false, base: null } };
+}
+
+function renderCoach() {
+  const p = S.pub, me = S.me, box = $("coach");
+  if (!p || !p.settings.tutorial || me.role !== "player") { box.hidden = true; return; }
+  const { key, st } = coachState();
+  if (st.done) { box.hidden = true; return; }
+  let step = COACH[st.step];
+  // advance through any steps whose goal is already met
+  while (step && step.done && step.done(p, me, st.base || { fills: me.fills.length })) {
+    st.step += 1;
+    st.base = { fills: me.fills.length };
+    step = COACH[st.step];
+  }
+  if (!st.base) st.base = { fills: me.fills.length };
+  store.set(key, st);
+  if (!step) { box.hidden = true; return; }
+  box.hidden = false;
+  $("coach-step").textContent = `Tutorial · step ${st.step + 1} of ${COACH.length}`;
+  setHTML($("coach-text"), esc(step.text));
+  $("coach-wait").textContent = step.wait || "";
+  $("coach-next").hidden = !(step.next || step.finish);
+  $("coach-next").textContent = step.finish ? "Finish" : "Next";
+}
+
+$("coach-next").addEventListener("click", () => {
+  const { key, st } = coachState();
+  const step = COACH[st.step];
+  if (step?.finish) st.done = true;
+  else { st.step += 1; st.base = { fills: S.me.fills.length }; }
+  store.set(key, st);
+  renderCoach();
+});
+$("coach-skip").addEventListener("click", () => {
+  const { key, st } = coachState();
+  st.done = true;
+  store.set(key, st);
+  renderCoach();
+});
 
 /* ---------------- trading actions ---------------- */
 const num = (id) => $(id).value.trim();
@@ -1411,6 +1736,11 @@ $("btn-create").addEventListener("click", () => {
   const name = homeName();
   if (!name) return;
   sendOrQueue({ t: "create", name });
+});
+$("btn-tutorial").addEventListener("click", () => {
+  const name = homeName();
+  if (!name) return;
+  sendOrQueue({ t: "create", name, settings: { tutorial: true } });
 });
 $("btn-join").addEventListener("click", doJoin);
 $("home-code").addEventListener("keydown", (e) => { if (e.key === "Enter") doJoin(); });

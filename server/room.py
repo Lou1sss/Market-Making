@@ -34,6 +34,9 @@ BOT_NAMES = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "H
 BOOK_DEPTH = 300  # price levels per side sent to clients (the ladder shows every one)
 ITEM_RANGE = (3, 8)  # cards / dice: one revealed per phase, so phases = count
 EVENT_PHASES = 8  # default phases for the news-driven stock
+MARKOUT_SECONDS = 10.0  # passive fills are judged by where the mid is this long afterwards
+FAIR_SAMPLES = 400  # Monte Carlo draws for the post-round 'fair at the time' figure
+MAX_ARBS = 5
 
 
 class GameError(Exception):
@@ -77,6 +80,7 @@ class Settings:
     phases: int = 5
     phase_seconds: int = 45
     closing_seconds: int = 20  # after the last phase: no new information, time to digest it
+    tutorial: bool = False  # guided practice room (coach marks on the client)
     tick: float = 1  # estimation question's main market only; other ticks are derived
     max_position: int = 20  # per market
     max_order_qty: int = 10
@@ -110,7 +114,7 @@ class Settings:
         s.max_position = _clamp_int(d.get("max_position", s.max_position), 1, 10000, s.max_position)
         s.max_order_qty = _clamp_int(d.get("max_order_qty", s.max_order_qty), 1, 1000, s.max_order_qty)
         s.max_players = _clamp_int(d.get("max_players", s.max_players), 2, HARD_MAX_PLAYERS, s.max_players)
-        for b in ("private_hints", "cancel_on_reveal", "show_counterparties"):
+        for b in ("private_hints", "cancel_on_reveal", "show_counterparties", "tutorial"):
             if b in d:
                 setattr(s, b, bool(d[b]))
         try:
@@ -179,6 +183,14 @@ class Room:
         self.phase_ends_at = 0.0
         self.market: RandomSumMarket | FermiMarket | EventMarket | None = None
         self.closing = False  # the closing period after the last phase
+        # post-round review, recorded during the round and shown only after settlement
+        self.info_version = 0  # bumps whenever public information changes
+        self._fair_cache: dict = {}
+        self._fair_rng = random.Random(seed)
+        self.round_fills: dict[str, list] = {}  # player id -> every fill this round, with fair value at the time
+        self._markouts: list[dict] = []  # passive fills waiting for their markout
+        self.arbs: list[dict] = []  # put-call parity gaps seen this round
+        self._arb_checked = 0.0
         self.contracts: list[ct.Contract] = []
         self._oids = itertools.count(1)
         self.books: dict[str, OrderBook] = {}
@@ -337,6 +349,9 @@ class Room:
         self.last_px, self.vol, self.values = {}, {}, {}
         self.trades = []
         self.results = []
+        self.info_version += 1
+        self._fair_cache = {}
+        self.round_fills, self._markouts, self.arbs = {}, [], []
         for p in self.players.values():
             p.pos, p.cash, p.avg = {}, {}, {}
             p.volume = p.trade_count = 0
@@ -373,10 +388,12 @@ class Room:
         if self.market is not None and self.market.kind == "events" and not self.closing:
             seconds_in = self.settings.phase_seconds - max(0.0, self.phase_ends_at - now)
             for item in self.market.due(self.phase, seconds_in):
+                self.info_version += 1
                 self.events.append((None, {"t": "event", "kind": "news", "item": item.view()}))
                 for pid in self.brains:
                     self._wake_bot(pid, now)
                 self.dirty = True
+        self._review_tick(now)
         if now >= self.phase_ends_at:
             self._next_phase()
 
@@ -399,15 +416,16 @@ class Room:
         assert self.market is not None
         if self.closing or (self.phase >= self.settings.phases and self.settings.closing_seconds <= 0):
             if not self.closing:
-                self.market.reveal_next()  # the last phase's news effects, for the record
+                self.market.reveal_rest()  # everything still hidden, for the record
             self._settle()
             return
         if self.phase >= self.settings.phases:
-            # Last phase over: whatever it still had to say comes out now, then a closing period
-            # with no new information before settlement.
+            # Last phase over: everything still hidden comes out now (the last card or die, the last
+            # news effects), then a closing period with no new information before settlement.
             self.closing = True
             self.phase_ends_at = time.time() + self.settings.closing_seconds
-            reveal = self.market.reveal_next()
+            reveal = self.market.reveal_rest()
+            self.info_version += 1
             if reveal and self.settings.cancel_on_reveal:
                 for book in self.books.values():
                     for p in self.players.values():
@@ -424,6 +442,7 @@ class Room:
         if self.market.kind == "fermi" and self.phase == 2:
             self._list_fermi_options()
         reveal = self.market.reveal_next()
+        self.info_version += 1
         if reveal and self.settings.cancel_on_reveal:
             for book in self.books.values():
                 for p in self.players.values():
@@ -456,6 +475,7 @@ class Room:
 
     def _settle(self) -> None:
         assert self.market is not None
+        self._review_tick(time.time(), final=True)
         self.closing = False
         outcome = self._outcome()
         main = self.contracts[0]
@@ -629,6 +649,7 @@ class Room:
             rec = {"seq": len(self.trades) + 1, "ts": int(f.ts * 1000), "m": c.id, "price": price, "qty": f.qty,
                    "aggr": f.aggressor, "buyer": buyer.name, "seller": seller.name, "phase": self.phase}
             self.trades.append(rec)
+            self._log_fill(c, rec, buyer, seller, f)
             show = self.settings.show_counterparties
             for pl, side, cp in ((buyer, BUY, seller), (seller, SELL, buyer)):
                 fill = {"ts": rec["ts"], "m": c.id, "market": c.name, "side": side, "price": price, "qty": f.qty,
@@ -641,6 +662,131 @@ class Room:
         if res.fills:
             self.last_trade_at = time.time()
             self._stir_bots(self.last_trade_at)
+
+    # ------------------------------------------------------------------ post-round review
+    # Everything here is recorded during the round but only sent to players after settlement.
+    def _public_fair(self, cid: str) -> float | None:
+        """What a contract was worth on public information at this moment (None for estimation
+        questions, which have no objective value until settlement: the review uses the mid there)."""
+        m = self.market
+        if m is None or m.kind == "fermi":
+            return None
+        if self._fair_cache.get("v") != self.info_version:
+            rng = self._fair_rng
+            if m.kind == "events":
+                from .events import simulate_final
+                outcomes = [simulate_final(m, rng) for _ in range(FAIR_SAMPLES)]
+            else:
+                known = set(m.revealed)
+                unknown = [i for i in range(m.count) if i not in known]
+                if m.source == "cards":
+                    seen = {(m.items[i]["value"], m.items[i]["suit"]) for i in known}
+                    pool = [{"value": v, "suit": su} for v in range(1, 14) for su in range(4) if (v, su) not in seen]
+                outcomes = []
+                for _ in range(FAIR_SAMPLES):
+                    items = list(m.items)
+                    draws = rng.sample(pool, len(unknown)) if m.source == "cards" else \
+                        [{"value": rng.randint(1, m.sides)} for _ in unknown]
+                    for i, d in zip(unknown, draws):
+                        items[i] = d
+                    outcomes.append(items)
+            vals = {c.id: sum(c.payoff(o) for o in outcomes) / len(outcomes) for c in self.contracts if c.listed}
+            self._fair_cache = {"v": self.info_version, "vals": vals}
+        return self._fair_cache["vals"].get(cid)
+
+    def _mid(self, cid: str) -> float | None:
+        c, book = self.contract(cid), self.books.get(cid)
+        if book is None:
+            return None
+        bb, ba = book.best(BUY), book.best(SELL)
+        if bb is not None and ba is not None:
+            return (self.px(c, bb) + self.px(c, ba)) / 2
+        return self.last_px.get(cid)
+
+    def _log_fill(self, c: ct.Contract, rec: dict, buyer: Player, seller: Player, f) -> None:
+        fair = self._public_fair(c.id)
+        kind = "fair"
+        if fair is None:
+            fair, kind = self._mid(c.id), "mid"
+        for pl, side in ((buyer, BUY), (seller, SELL)):
+            maker = side != f.aggressor
+            entry = {"ts": rec["ts"], "m": c.id, "side": side, "qty": f.qty, "price": rec["price"], "phase": self.phase,
+                     "fair": None if fair is None else round(fair, 6), "fair_kind": kind, "maker": maker, "markout": None}
+            log = self.round_fills.setdefault(pl.id, [])
+            if len(log) < 2000:
+                log.append(entry)
+                if maker:
+                    self._markouts.append({"entry": entry, "due": rec["ts"] / 1000 + MARKOUT_SECONDS})
+
+    def _review_tick(self, now: float, final: bool = False) -> None:
+        if self.status != "running":
+            return
+        # markouts: where the mid is MARKOUT_SECONDS after a passive fill (or at settlement, if sooner)
+        keep = []
+        for mk in self._markouts:
+            if final or now >= mk["due"]:
+                e = mk["entry"]
+                mid = self._mid(e["m"])
+                if mid is not None:
+                    e["markout"] = round((mid - e["price"]) * (1 if e["side"] == BUY else -1), 6)
+            else:
+                keep.append(mk)
+        self._markouts = keep
+        if not final and now - self._arb_checked >= 0.5:
+            self._arb_checked = now
+            self._check_parity(now)
+
+    def _check_parity(self, now: float) -> None:
+        """Put-call parity on executable prices: call − put should equal main − strike."""
+        ids = {c.id: c for c in self.contracts if c.listed}
+        if not {"main", "call", "put"} <= ids.keys() or len(self.arbs) >= MAX_ARBS:
+            return
+        main, call, put = ids["main"], ids["call"], ids["put"]
+        k = call.spec.get("k")
+        if k is None or put.spec.get("k") != k:
+            return
+        def side(cid, s):
+            t = self.books[cid].best(s)
+            return None if t is None else self.px(self.contract(cid), t)
+        sb, sa, cb, ca, pb, pa = (side("main", BUY), side("main", SELL), side("call", BUY), side("call", SELL),
+                                  side("put", BUY), side("put", SELL))
+        thr = max(1.0, 2 * main.tick)
+        found = []
+        if None not in (sb, ca, pb) and (sb - k) - (ca - pb) > thr:
+            found.append(("sell_main", (sb - k) - (ca - pb),
+                          f"Buy Call at {ca:g}, sell Put at {pb:g}, sell the main market at {sb:g}"))
+        if None not in (sa, cb, pa) and (cb - pa) - (sa - k) > thr:
+            found.append(("buy_main", (cb - pa) - (sa - k),
+                          f"Sell Call at {cb:g}, buy Put at {pa:g}, buy the main market at {sa:g}"))
+        for direction, gap, how in found:
+            last = next((a for a in reversed(self.arbs) if a["dir"] == direction), None)
+            if last and now * 1000 - last["ts"] < 5000:
+                continue
+            self.arbs.append({"ts": int(now * 1000), "phase": self.phase, "dir": direction, "gap": round(gap, 4),
+                              "how": how, "k": k})
+
+    def _review_for(self, p: Player) -> dict | None:
+        """The player's own review (sent only after settlement)."""
+        if self.status != "settled" or p.role != "player":
+            return None
+        fills = []
+        edge_total, mk_pts, mk_lots = 0.0, 0.0, 0
+        for e in self.round_fills.get(p.id, []):
+            c = self.contract(e["m"])
+            sign = 1 if e["side"] == BUY else -1
+            mult = c.mult or 0.0
+            edge = None if e["fair"] is None else round(mult * (e["fair"] - e["price"]) * sign * e["qty"], 3)
+            if edge is not None:
+                edge_total += edge
+            mo = None if e["markout"] is None else round(mult * e["markout"] * e["qty"], 3)
+            if mo is not None:
+                mk_pts += mo
+                mk_lots += e["qty"]
+            fills.append({**e, "edge": edge, "markout_pts": mo})
+        result = next((r for r in self.results if r["id"] == p.id), None)
+        pnl = result["pnl"] if result else 0.0
+        return {"fills": fills, "edge": round(edge_total, 2), "luck": round(pnl - edge_total, 2),
+                "markout_per_lot": round(mk_pts / mk_lots, 3) if mk_lots else None, "maker_lots": mk_lots}
 
     # ------------------------------------------------------------------ bots
     # Each bot runs on its own clock. When it "thinks" it writes a short plan (cancel a stale bid,
@@ -846,6 +992,7 @@ class Room:
             ],
             "results": self.results if self.status == "settled" else None,
             "bot_review": self.bot_review if self.status == "settled" else None,
+            "arbs": self.arbs if self.status == "settled" else None,
             "max_bots": MAX_BOTS,
         }
         # The custom question's answer/hints are secret: only the host sees them (via private_snapshot).
@@ -881,6 +1028,7 @@ class Room:
             "orders": orders,
             "hint": hint,
             "fills": p.fills[-30:],
+            "review": self._review_for(p),
             "secret_settings": ({k: getattr(self.settings, k) for k in
                                  ("custom_question", "custom_answer", "custom_hints", "custom_unit")}
                                 if p.id == self.host_id and not self._trading_host(p) else None),

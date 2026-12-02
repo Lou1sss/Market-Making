@@ -36,7 +36,22 @@
   </div>
   <div class="top-right">
     <button id="btn-advance" class="btn" hidden>Next phase<span class="wide-only">&nbsp;→</span></button>
+    <button class="btn icon" id="btn-keys" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" aria-expanded="false">?</button>
+    <button class="btn icon" id="btn-sound" title="Sound off" aria-label="Turn sound on" aria-pressed="false"></button>
     <button class="btn icon" data-theme-toggle title="Switch light / dark" aria-label="Switch light or dark theme">◐</button>
+  </div>
+  <div class="keys-panel" id="keys-panel" hidden>
+    <div class="keys-title">Keyboard shortcuts <small>with the mouse over a ladder (or for the active market)</small></div>
+    <dl>
+      <dt><kbd>B</kbd></dt><dd>Buy now at the best ask (size from the ladder's size box)</dd>
+      <dt><kbd>S</kbd></dt><dd>Sell now at the best bid</dd>
+      <dt><kbd>J</kbd></dt><dd>Join both sides: bid at the best bid, offer at the best ask (replaces your orders there)</dd>
+      <dt><kbd>1</kbd>–<kbd>9</kbd></dt><dd>Set the ladder's size</dd>
+      <dt><kbd>X</kbd></dt><dd>Cancel your orders in that market</dd>
+      <dt><kbd>C</kbd></dt><dd>Re-centre the ladder</dd>
+      <dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Scroll the focused ladder</dd>
+      <dt><kbd>?</kbd></dt><dd>Show or hide this panel</dd>
+    </dl>
   </div>
 </header>
 
@@ -58,6 +73,7 @@
       <input id="home-name" maxlength="20" autocomplete="nickname" placeholder="e.g. Alice">
     </label>
     <button id="btn-create" class="btn primary big">Create a room</button>
+    <button id="btn-tutorial" class="btn big">Practice with a guided tutorial</button>
     <div class="join-row">
       <input id="home-code" maxlength="4" placeholder="Room code" autocomplete="off" aria-label="Room code">
       <button id="btn-join" class="btn">Join</button>
@@ -154,16 +170,23 @@
       </div>
       <div class="box mine" id="r-mine"></div>
     </div>
+    <div class="review" id="review" hidden>
+      <details class="box rv" open><summary><h3>Your risk at the end</h3><span class="muted-sm">points against where it could have settled</span></summary><div class="rv-body" id="rv-pnl"></div></details>
+      <details class="box rv" open><summary><h3>Price and your trades</h3><span class="muted-sm">main market</span></summary><div class="rv-body" id="rv-time"></div></details>
+      <details class="box rv"><summary><h3>Trade quality</h3><span class="muted-sm" id="rv-trades-note"></span></summary><div class="rv-body" id="rv-trades"></div></details>
+      <details class="box rv" id="rv-markout-box"><summary><h3>After your quotes were hit</h3><span class="muted-sm">where the mid was 10 s later</span></summary><div class="rv-body" id="rv-markout"></div></details>
+      <details class="box rv" id="rv-arbs-box"><summary><h3>Parity gaps</h3><span class="muted-sm">Call − Put versus main − strike</span></summary><div class="rv-body" id="rv-arbs"></div></details>
+    </div>
     <div class="res-grid">
       <div class="box">
         <div class="box-h"><h3>Leaderboard</h3><span class="muted-sm num" id="r-sum"></span></div>
         <div class="podium" id="r-podium"></div>
         <div class="table-wrap"><table class="rtable"><thead><tr><th>#</th><th>Player</th><th>Round</th><th>Total</th><th>Volume</th></tr></thead><tbody id="r-table"></tbody></table></div>
       </div>
-      <div class="box" id="bot-review" hidden>
-        <div class="box-h"><h3>Bot review · 90% interval</h3><span class="muted-sm">light: start · dark: end · line: truth</span></div>
+      <details class="box rv" id="bot-review" hidden>
+        <summary><h3>Bot review · 90% interval</h3><span class="muted-sm">light: start · dark: end · line: truth</span></summary>
         <div class="ci" id="bot-review-rows"></div>
-      </div>
+      </details>
     </div>
   </section>
 
@@ -172,7 +195,8 @@
       <div id="ladders" class="ladders"></div>
       <p class="ladder-help">Click the <span class="pos">left</span> half of a row to bid there and the <span class="neg">right</span> half to offer;
         crossing the other side trades at once. Click one of your orders to cancel it, or <b>right-click</b> a price to cancel
-        everything you have there. With the mouse over a ladder, <kbd>X</kbd> cancels that market and <kbd>C</kbd> re-centres it.</p>
+        everything you have there. With the mouse over a ladder: <kbd>B</kbd> buy, <kbd>S</kbd> sell, <kbd>J</kbd> join both sides,
+        <kbd>1</kbd>–<kbd>9</kbd> size, <kbd>X</kbd> cancel, <kbd>C</kbd> re-centre. Press <kbd>?</kbd> for the full list.</p>
     </div>
     <aside class="side">
       <div class="box" id="pnl-panel"></div>
@@ -216,6 +240,11 @@
 </main>
 
 <div id="toasts" aria-live="polite"></div>
+<aside class="coach" id="coach" hidden aria-live="polite">
+  <div class="coach-top"><span class="eyebrow" id="coach-step"></span><button class="link-btn" id="coach-skip">Skip tutorial</button></div>
+  <p id="coach-text"></p>
+  <div class="coach-actions"><span class="muted-sm" id="coach-wait"></span><button class="btn primary" id="coach-next" hidden>Next</button></div>
+</aside>
 <script src="/static/app.js"></script>
 </body>
 </html>

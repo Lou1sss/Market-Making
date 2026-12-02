@@ -72,6 +72,14 @@ class RandomSumMarket:
         self.revealed.extend(batch)
         return {"type": "items", "items": [{"slot": i, **self.items[i]} for i in batch]}
 
+    def reveal_rest(self) -> dict | None:
+        """Closing period: turn over everything still hidden, so the last item can be digested before settlement."""
+        batch = [i for i in self.reveal_order if i not in self.revealed]
+        if not batch:
+            return None
+        self.revealed.extend(batch)
+        return {"type": "items", "items": [{"slot": i, **self.items[i]} for i in batch]}
+
     def public_state(self) -> dict:
         return {"revealed": [{"slot": i, **self.items[i]} for i in self.revealed],
                 "revealed_sum": sum(self.items[i]["value"] for i in self.revealed)}
@@ -117,6 +125,14 @@ class FermiMarket:
             return None
         self.revealed += 1
         return {"type": "hint", "hint": self.hints[self.revealed - 1]}
+
+    def reveal_rest(self) -> dict | None:
+        """Closing period: any hint not yet shown (normally none: the last one opens the final phase)."""
+        rest = self.hints[self.revealed:]
+        if not rest:
+            return None
+        self.revealed = len(self.hints)
+        return {"type": "hint", "hint": "; ".join(rest)}
 
     def public_state(self) -> dict:
         return {"hints": self.hints[: self.revealed]}

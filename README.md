@@ -58,6 +58,20 @@ price ladder. None are selected by default.
   orders to cancel it; right-click a price to cancel your orders there; with the mouse over a ladder, X
   cancels that market and C re-centres it.
 
+## Practice, shortcuts and review
+
+- **Guided tutorial**: "Practice with a guided tutorial" on the home page opens a card round against three slow
+  bots, with step-by-step hints that advance as you trade. Skip it at any time; normal rooms never show it.
+- **Keyboard**: with the mouse over a ladder, B buys at the best ask, S sells at the best bid (both immediate or
+  cancel), J joins both sides, 1–9 set the size, X cancels that market, C re-centres. Press ? for the list.
+- **Sound**: off by default; the speaker button turns on short cues for your fills, news, phase changes and the
+  closing period.
+- **Round review** (after settlement only): edge (what your trades were worth on public information when you
+  made them; for estimation questions, against the market mid), luck (the rest of your P&L), where the mid was
+  10 s after your quotes were hit, and put-call parity gaps when Call, Put and the main market all trade. Open
+  the full review for your risk-by-outcome chart, the price timeline with your trades, and your best and worst
+  fills.
+
 ## Bots
 
 The host can add up to 10 bots per room from the lobby. They run on the server at "normal" difficulty.
@@ -102,6 +116,7 @@ server/
   app.py        HTTP + WebSocket and the broadcast loop
 static/         front end (plain JS, no build step)
 tools/bots.py   external bots / load test
+tools/fuzz_*.py game and websocket fuzzers used before every release
 tests/          unit tests
 ```
 

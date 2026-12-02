@@ -34,6 +34,8 @@ RATE_PER_SEC = 25  # sustained messages per second per connection
 RATE_BURST = 50
 EMPTY_ROOM_TTL = 30 * 60
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+TUTORIAL_SETTINGS = {"tutorial": True, "market": "cards", "count": 5, "phase_seconds": 60, "closing_seconds": 20,
+                     "bot_speed": "slow", "contracts": [], "private_hints": False, "cancel_on_reveal": False}
 
 rooms: dict[str, Room] = {}
 conns: dict[str, dict[str, "Conn"]] = {}  # room code -> player id -> live connection
@@ -151,9 +153,16 @@ def handle(conn: Conn, msg: dict) -> None:
     if t == "create":
         if len(rooms) >= MAX_ROOMS:
             raise GameError("The server is full. Please try again later")
-        room = Room(new_code(), Settings.from_dict(msg.get("settings") or {}))
+        settings = Settings.from_dict(msg.get("settings") or {})
+        if settings.tutorial:  # guided practice: a gentle card round against three slow bots
+            settings = Settings.from_dict(TUTORIAL_SETTINGS)
+        room = Room(new_code(), settings)
         rooms[room.code] = room
-        bind(conn, room, room.add_player(msg.get("name", "")))
+        host = room.add_player(msg.get("name", ""))
+        if settings.tutorial:
+            for _ in range(3):
+                room.add_bot(host)
+        bind(conn, room, host)
         return
     if t == "join":
         room = rooms.get(str(msg.get("code", "")).strip().upper())

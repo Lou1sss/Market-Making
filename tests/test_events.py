@@ -93,3 +93,29 @@ def test_closing_period_for_every_market(monkeypatch):
 def test_no_closing_period_when_set_to_zero(monkeypatch):
     room, h, clock = run_room(monkeypatch, {"market": "cards", "closing_seconds": 0}, 1)
     assert room.status == "settled"
+
+
+@pytest.mark.parametrize("market,extra", [
+    ("cards", {}), ("dice", {"count": 8}), ("fermi", {}), ("events", {}),
+    ("fermi", {"fermi_mode": "custom", "custom_question": "Q", "custom_answer": "5", "custom_hints": "a\nb"}),
+])
+def test_closing_starts_with_everything_revealed(market, extra, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    room = Room("X", Settings.from_dict({"market": market, **extra}), seed=2)
+    h = room.add_player("h")
+    room.start(h)
+    while not room.closing:
+        assert room.status == "running"
+        room.advance(h)
+    st, m = room.market.public_state(), room.market
+    if market in ("cards", "dice"):
+        assert len(st["revealed"]) == m.count and sum(i["value"] for i in st["revealed"]) == m.value
+        closing = next(e for _, e in room.events if e.get("kind") == "closing")
+        assert closing["reveal"]["type"] == "items"  # the last card / die comes out with the closing call
+    elif market == "fermi":
+        assert len(st["hints"]) == len(m.hints)
+    else:
+        assert all(i["resolved"] for i in st["news"]) and len(st["news"]) == len(m.items)
+    room.advance(h)
+    assert room.status == "settled"

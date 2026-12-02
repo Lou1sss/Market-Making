@@ -117,12 +117,13 @@ class Contract:
     listed: bool = True
     tail: bool = False
     bounded: bool = False  # pays 0..100
+    spec: dict = field(default_factory=dict)  # payoff shape for the post-round chart: type, k, lo, hi
 
     def view(self) -> dict:
         return {"id": self.id, "name": self.name, "kind": self.kind, "desc": self.desc,
                 "mean": round(self.mean, 4), "sd": round(self.sd, 4),
                 "mult": None if self.mult is None else float(f"{self.mult:.6g}"), "tick": self.tick,
-                "listed": self.listed, "tail": self.tail, "bounded": self.bounded}
+                "listed": self.listed, "tail": self.tail, "bounded": self.bounded, "spec": self.spec}
 
 
 def _options(main_fn: Callable, mean: float, sd: float, integer: bool, keys: list[str]) -> list[Contract]:
@@ -139,7 +140,9 @@ def _options(main_fn: Callable, mean: float, sd: float, integer: bool, keys: lis
         "band": (f"Range {fmt_num(lo)}–{fmt_num(hi)}", lambda o: 100.0 if lo < main_fn(o) < hi else 0.0,
                  f"Pays 100 if main lands between {fmt_num(lo)} and {fmt_num(hi)}, else 0", True),
     }
-    return [Contract(key, defs[key][0], "option", defs[key][1], defs[key][2], bounded=defs[key][3])
+    specs = {"call": {"type": "call", "k": k}, "put": {"type": "put", "k": k}, "straddle": {"type": "straddle", "k": k},
+             "binary": {"type": "binary", "k": kb}, "band": {"type": "band", "lo": lo, "hi": hi}}
+    return [Contract(key, defs[key][0], "option", defs[key][1], defs[key][2], bounded=defs[key][3], spec=specs[key])
             for key in OPTION_KEYS if key in keys]
 
 
@@ -171,10 +174,10 @@ def build(market, settings, rng: random.Random) -> list[Contract]:
             stats, main_label = CARD_STATS, "Sum"
         main_fn = lambda items: float(sum(i["value"] for i in items))
         samples = [draw() for _ in range(6000)]
-        main = Contract("main", main_label, "main", main_fn, "Main market")
+        main = Contract("main", main_label, "main", main_fn, "Main market", spec={"type": "main"})
         _calibrate([main], samples)
         out = [main] + [Contract(k, stats[k][0], "stat", (lambda f: lambda it: float(f(it, sides)))(stats[k][1]),
-                                 stats[k][3]) for k in extra if k in stats]
+                                 stats[k][3], spec={"type": "stat"}) for k in extra if k in stats]
         out += _options(main_fn, main.mean, main.sd, True, extra)
         _calibrate(out[1:], samples)
         return out
@@ -182,14 +185,15 @@ def build(market, settings, rng: random.Random) -> list[Contract]:
         from .events import EventMarket  # local import: events imports nothing from here
         vals = [float(EventMarket(prng, settings.phases, settings.event_rate).value) for _ in range(1500)]
         ident = lambda v: float(v)
-        main = Contract("main", "Final value", "main", ident, "Main market")
+        main = Contract("main", "Final value", "main", ident, "Main market", spec={"type": "main"})
         _calibrate([main], vals)
         main.tick = 1
         out = [main] + _options(ident, 50.0, main.sd, True, extra)
         _calibrate(out[1:], vals)
         return out
     # estimation question: only the main contract until the reference price X is known
-    main = Contract("main", "Answer", "main", lambda v: float(v), "Main market", mult=None, tick=settings.tick)
+    main = Contract("main", "Answer", "main", lambda v: float(v), "Main market", mult=None, tick=settings.tick,
+                    spec={"type": "main"})
     pending = [Contract(k, OPTION_LABELS[k], "option", lambda v: 0.0, "Lists in phase 2, struck at the main market mid at the end of phase 1",
                         listed=False, bounded=k in ("binary", "band")) for k in extra]
     return [main] + pending
@@ -207,13 +211,16 @@ def list_fermi_options(contracts: list[Contract], x: float, rng: random.Random) 
         if c.id == "binary":
             c.name, c.desc = f"Binary >{fmt_num(x)}", f"Pays 100 if the answer > {fmt_num(x)}, else 0"
             c.payoff = lambda v, x=x: 100.0 if v > x else 0.0
+            c.spec = {"type": "binary", "k": x}
         elif c.id == "band":
             lo, hi = x / 2, x * 2
             c.name, c.desc = f"Range {fmt_num(lo)}–{fmt_num(hi)}", f"Pays 100 if the answer is between {fmt_num(lo)} and {fmt_num(hi)}"
             c.payoff = lambda v, lo=lo, hi=hi: 100.0 if lo < v < hi else 0.0
+            c.spec = {"type": "band", "lo": lo, "hi": hi}
         elif c.id == "straddle":
             c.name, c.desc = f"Straddle {fmt_num(x)}", f"Pays |answer − {fmt_num(x)}|"
             c.payoff = lambda v, x=x: abs(v - x)
+            c.spec = {"type": "straddle", "k": x}
         fresh.append(c)
     prng = random.Random(rng.random())
     samples = [x * math.exp(prng.gauss(0, math.log(3))) for _ in range(6000)]
